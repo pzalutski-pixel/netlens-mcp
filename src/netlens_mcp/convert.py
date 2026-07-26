@@ -234,11 +234,19 @@ _RAIL_MIN_CHARS = 200
 _RAIL_DENSITY = 0.8
 
 
-def _is_link_rail(node: _Node) -> bool:
+# A rail is by definition a *minority* of the region it sits in. On an index or
+# homepage the links are the content, so a block holding most of the region's text
+# is never a rail no matter how link-dense it is.
+_RAIL_MAX_SHARE = 0.4
+
+
+def _is_link_rail(node: _Node, region_text: int = 0) -> bool:
     if node.tag in ("a", "td", "th"):
         return False
     text, links = _stats(node)
     if text < _RAIL_MIN_CHARS:
+        return False
+    if region_text and text / region_text > _RAIL_MAX_SHARE:
         return False
     return links / text >= _RAIL_DENSITY
 
@@ -250,6 +258,8 @@ class _Writer:
         self.list_stack: list[list] = []
         self.in_pre = False
         self.root: _Node | None = None
+        self.root_text = 0
+        self.prune_rails = True
 
     def emit(self, s: str):
         self.bufs[-1].append(s)
@@ -280,7 +290,7 @@ class _Writer:
         tag = node.tag
 
         # Prune navigation rails, but never the region we were asked to render.
-        if node is not self.root and _is_link_rail(node):
+        if self.prune_rails and node is not self.root and _is_link_rail(node, self.root_text):
             return
 
         if tag == "br":
@@ -461,6 +471,12 @@ def _parse(html: str) -> _Node:
 def _write(node: _Node, base_url: str) -> str:
     writer = _Writer(base_url)
     writer.root = node
+    text, links = _stats(node)
+    writer.root_text = text
+    # Rail pruning separates navigation from prose. On an index or homepage the
+    # links *are* the content, so when the whole region is link-dense there is
+    # nothing to separate and pruning would delete the page.
+    writer.prune_rails = not (text and links / text > 0.5)
     writer.walk(node)
     return writer.result()
 
