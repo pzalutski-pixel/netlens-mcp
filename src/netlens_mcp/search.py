@@ -160,14 +160,21 @@ def _searxng(query: str, limit: int) -> list[dict]:
     ]
 
 
-def _run_engine(name: str, query: str, limit: int) -> list[dict]:
+def _run_engine(name: str, query: str, limit: int) -> tuple[list[dict], int]:
+    """Run one engine. Returns (results, served_page_chars).
+
+    The page size is reported so the caller can tell "the engine had nothing" from
+    "the engine served a full page we failed to parse" — these look identical from
+    the results alone, and the second one is a broken scraper.
+    """
     if name == "searxng":
-        return _searxng(query, limit)
+        return _searxng(query, limit), 0
     build, parse = ENGINES[name]
     res = fetcher.fetch(build(query))
     if res.get("status") and res["status"] >= 400:
-        return []
-    return parse(res["html"], limit)
+        return [], 0
+    html = res.get("html") or ""
+    return parse(html, limit), len(html)
 
 
 def available_engines() -> list[str]:
@@ -187,22 +194,37 @@ def _resolve_order(engine: str | None) -> tuple[str, ...]:
     return DEFAULT_ORDER
 
 
-def search(query: str, limit: int | None = None, engine: str | None = None) -> list[dict]:
-    """Search the web and return [{title, url, snippet}].
+def search_detailed(query: str, limit: int | None = None, engine: str | None = None) -> dict:
+    """Search and report how the attempt went, not just the results.
 
-    By default returns the full first page of results (~10) so nothing is dropped
-    by an arbitrary cap; `limit` optionally trims that (capped at SAFETY_MAX_RESULTS).
-    `engine` selects the backend (default: auto-fallback chain). Falls through to
-    the next engine when one errors or yields no results.
+    Returns {results, parser_suspect}. `parser_suspect` lists engines that served a
+    substantial page yet yielded nothing — the signature of markup having changed
+    under a scraper, which is otherwise indistinguishable from "no matches" and
+    would degrade silently. These parsers scrape HTML nobody controls, so they will
+    break eventually; the goal is that the breakage is visible when it happens.
     """
     cap = min(limit, SAFETY_MAX_RESULTS) if (limit and limit > 0) else SAFETY_MAX_RESULTS
+    parser_suspect: list[str] = []
+
     for name in _resolve_order(engine):
         try:
-            results = _run_engine(name, query, cap)
+            results, page_chars = _run_engine(name, query, cap)
         except Exception:
             # A transport failure on one engine (DNS, TLS, timeout, curl error)
             # must not abandon the chain — that is the whole point of having one.
             continue
         if results:
-            return results
-    return []
+            return {"results": results, "parser_suspect": parser_suspect}
+        if page_chars > _SUBSTANTIAL_PAGE:
+            parser_suspect.append(name)
+
+    return {"results": [], "parser_suspect": parser_suspect}
+
+
+# A results page this large that yields nothing was served fine and parsed badly.
+_SUBSTANTIAL_PAGE = 10_000
+
+
+def search(query: str, limit: int | None = None, engine: str | None = None) -> list[dict]:
+    """Search the web and return [{title, url, snippet}]."""
+    return search_detailed(query, limit, engine)["results"]

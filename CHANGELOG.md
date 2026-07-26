@@ -4,6 +4,39 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-07-26
+
+### Fixed
+- **Relative links were not resolved.** Only `//host` and `/path` forms were
+  handled, so a bare reference like `item?id=42` or `../up` was emitted unchanged
+  and could not be followed. Resolution now uses RFC 3986 semantics against the
+  page URL, including its directory.
+- **Non-HTML responses were run through the HTML parser**, so a PDF, image or
+  archive URL returned pages of binary noise that looked like a result. The
+  payload type is now taken from the response's `Content-Type` (falling back to
+  its leading bytes) and reported plainly instead.
+- `javascript:`, `data:`, `blob:` and `about:` hrefs are click handlers or inline
+  payloads rather than destinations, and are now rendered as plain text. On one
+  discussion thread this removed 119 unusable link targets.
+- **Requests were handled one at a time**, so a single slow fetch stalled every
+  other call, including pings. Requests are now dispatched concurrently, with
+  only the response write serialised.
+- The near-empty-page notice asserted a single cause ("rendered client-side by
+  JavaScript") when a bot-verification wall, consent interstitial or login page
+  produces the same signature. It now reports the measurement and lists the
+  possibilities rather than diagnosing one.
+
+### Added
+- Cookies are kept across a redirect chain, so sites that bounce through a
+  cookie-setting interstitial reach the real page.
+- A search engine that serves a full results page yielding nothing parsable is
+  now reported as a likely parser breakage rather than silently looking like a
+  query with no matches. These parsers read markup nobody controls and will break
+  eventually; the aim is that it is visible when they do.
+- `NETLENS_USER_AGENT` overrides the request User-Agent. A User-Agent names a
+  specific browser build and cannot be made self-maintaining, so the default is
+  kept current and this allows overriding it without waiting for a release.
+
 ## [0.2.0] - 2026-07-26
 
 Initial release.

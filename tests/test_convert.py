@@ -256,6 +256,50 @@ def test_tables_are_valid_gfm():
     assert len(widths) == 1, f"ragged table columns: {lines}"
 
 
+def test_relative_links_resolved_per_rfc3986():
+    """Bare relative references resolve against the page's directory, not the host
+    root — getting this wrong emits links the reader cannot follow."""
+    page = f"""<html><body><main><p>{'Body. ' * 40}</p>
+      <a href="newest">bare relative</a>
+      <a href="item?id=42">query relative</a>
+      <a href="../up">parent relative</a>
+      <a href="/absolute">root relative</a>
+      <a href="//cdn.example.com/x">protocol relative</a>
+      <a href="https://other.example/full">absolute</a>
+    </main></body></html>"""
+    out = convert.page_to_markdown(page, "https://news.example.com/dir/page", mode="article")["markdown"]
+    assert "(https://news.example.com/dir/newest)" in out
+    assert "(https://news.example.com/dir/item?id=42)" in out
+    assert "(https://news.example.com/up)" in out
+    assert "(https://news.example.com/absolute)" in out
+    assert "(https://cdn.example.com/x)" in out
+    assert "(https://other.example/full)" in out
+
+
+def test_non_navigable_schemes_render_as_text():
+    """javascript:/data:/blob: hrefs are click handlers or payloads, not destinations."""
+    page = f"""<html><body><main><p>{'Body. ' * 40}</p>
+      <a href="javascript:void(0)">toggle</a>
+      <a href="data:text/plain;base64,QUJD">payload</a>
+      <a href="mailto:a@b.com">email me</a>
+      <a href="https://ok.example/p">real link</a>
+    </main></body></html>"""
+    out = convert.page_to_markdown(page, "https://example.com/p", mode="article")["markdown"]
+    assert "toggle" in out and "javascript:" not in out
+    assert "payload" in out and "base64" not in out
+    assert "[email me](mailto:a@b.com)" in out          # mailto is a real destination
+    assert "[real link](https://ok.example/p)" in out
+
+
+def test_warning_does_not_assert_a_cause():
+    """A near-empty page has several possible causes; naming one would be a guess."""
+    shell = "<html><body>" + ('<div class="w"></div>' * 3000) + "</body></html>"
+    w = convert.page_to_markdown(shell, "https://example.com", mode="article")["warning"]
+    assert w and "probably not in the response" in w
+    for cause in ("bot-verification", "JavaScript", "login wall"):
+        assert cause in w, f"should present {cause} as one possibility among several"
+
+
 def test_scripts_and_styles_dropped():
     html = "<html><body><main><script>evil()</script><style>.x{}</style><p>keep me</p></main></body></html>"
     out = convert.page_to_markdown(html, mode="article")["markdown"]

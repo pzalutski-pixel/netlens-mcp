@@ -20,6 +20,7 @@ elements are dropped outright; those cannot contain readable text by definition.
 import re
 from html import unescape
 from html.parser import HTMLParser
+from urllib.parse import urljoin
 
 # Void elements never get an end tag.
 _VOID = {"br", "img", "hr", "input", "meta", "link", "col", "wbr", "source", "area"}
@@ -302,6 +303,9 @@ def _best_node(root: _Node) -> _Node:
 _RAIL_MIN_CHARS = 200
 _RAIL_DENSITY = 0.8
 
+# href schemes that are not places a reader can go.
+_NON_NAVIGABLE_SCHEMES = {"javascript", "data", "blob", "about"}
+
 
 # A rail is by definition a *minority* of the region it sits in. On an index or
 # homepage the links are the content, so a block holding most of the region's text
@@ -342,17 +346,31 @@ class _Writer:
         return "".join(self.bufs.pop())
 
     def _resolve(self, href: str) -> str:
-        if href.startswith("//"):
-            return "https:" + href
-        if href.startswith("/") and self.base_url:
-            return self.base_url.rstrip("/") + href
-        return href
+        """Resolve a href against the page URL per RFC 3986.
+
+        Hand-rolling this only covers the cases you think of: "//host" and
+        "/path" are easy, but a bare relative reference like "item?id=1" or
+        "../x" resolves against the page's directory, and getting that wrong
+        emits links the reader cannot follow.
+        """
+        base = self.page_url or self.base_url
+        if not base:
+            return "https:" + href if href.startswith("//") else href
+        try:
+            return urljoin(base, href)
+        except ValueError:
+            return href
 
     def _link(self, text: str, href: str) -> str:
         """Render a link. URL characters are a large share of output on link-heavy
         pages, and a link pointing back into the page being read is never useful to
         the reader, so those are always emitted as plain text."""
         if not href or href.startswith("#") or self.links == "none":
+            return text
+        # Schemes that name no destination: script handlers used as click targets,
+        # inline payloads, browser-internal URLs. Judged by scheme, so this stays
+        # correct as sites change.
+        if href.split(":", 1)[0].strip().lower() in _NON_NAVIGABLE_SCHEMES:
             return text
         target = self._resolve(href)
         if self.page_url and target.split("#")[0] == self.page_url:
@@ -623,11 +641,20 @@ _SHELL_MAX_TEXT = 500
 
 
 def _shell_warning(page_text: int, raw_chars: int) -> str | None:
+    """Report the measurement, not a diagnosis.
+
+    A near-empty page can be a client-rendered shell, a bot-verification wall, a
+    consent interstitial or a soft error page, and they are indistinguishable from
+    the response alone. Naming one cause would be a guess that reads as fact, and
+    guessing from page wording is exactly the kind of rule that rots. State what
+    was measured and let the caller interpret it.
+    """
     if page_text < _SHELL_MAX_TEXT and raw_chars > _SHELL_MIN_HTML:
         return (
             f"Only {page_text} characters of readable text were found in "
-            f"{raw_chars:,} characters of HTML. This page appears to be rendered "
-            f"client-side by JavaScript, which this reader does not execute, so its "
-            f"content is not present in the response the server sent."
+            f"{raw_chars:,} characters of HTML, so the content you asked for is "
+            f"probably not in the response the server sent. Common causes are a "
+            f"page assembled client-side by JavaScript (which this reader does not "
+            f"execute), a bot-verification or consent interstitial, or a login wall."
         )
     return None

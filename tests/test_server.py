@@ -85,14 +85,62 @@ async def test_web_fetch_max_chars_truncates(monkeypatch):
     assert "truncated at 200 characters" in text
 
 
+def test_non_html_content_types_detected():
+    assert server._non_html_kind("application/pdf", "") == "a PDF document"
+    assert server._non_html_kind("image/png", "") == "an image"
+    assert server._non_html_kind("text/html; charset=utf-8", "<html>") is None
+    assert server._non_html_kind("text/plain", "hello") is None
+    # no Content-Type at all: fall back to the leading bytes
+    assert server._non_html_kind("", "%PDF-1.5 junk") == "a PDF document"
+    assert server._non_html_kind("", "<!doctype html>") is None
+
+
+async def test_pdf_returns_explanation_not_binary(monkeypatch):
+    monkeypatch.setattr(server.fetcher, "fetch",
+                        lambda url: {"url": url, "status": 200, "content_type": "application/pdf",
+                                     "html": "%PDF-1.5 \x86 0 obj << /Type /XObject"})
+    r = await server.handle_request({"jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                                     "params": {"name": "web_fetch", "arguments": {"url": "e.com/x.pdf"}}})
+    text = r["result"]["content"][0]["text"]
+    assert "a PDF document" in text
+    assert "/Type /XObject" not in text, "binary payload must not be emitted as content"
+
+
+async def test_broken_search_parser_is_reported(monkeypatch):
+    """A full results page that parses to nothing means the scraper broke."""
+    monkeypatch.setattr(server.search, "search_detailed",
+                        lambda q, limit, engine: {"results": [], "parser_suspect": ["bing"]})
+    r = await server.handle_request({"jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                                     "params": {"name": "web_search", "arguments": {"query": "x"}}})
+    text = r["result"]["content"][0]["text"]
+    assert "changed its markup" in text and "bing" in text
+
+
+async def test_requests_are_handled_concurrently(monkeypatch):
+    """A slow fetch must not block other calls behind it."""
+    import asyncio as _a
+
+    async def slow(name, arguments):
+        await _a.sleep(0.3)
+        return server.tool_result("slow done")
+
+    monkeypatch.setattr(server, "handle_tool_call", slow)
+    t0 = _a.get_event_loop().time()
+    calls = [server.handle_request({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+                                    "params": {"name": "web_fetch", "arguments": {"url": "e.com"}}})
+             for i in range(5)]
+    await _a.gather(*calls)
+    assert _a.get_event_loop().time() - t0 < 1.0, "requests serialised instead of overlapping"
+
+
 async def test_web_search_passes_engine_through(monkeypatch):
     captured = {}
 
     def fake_search(query, limit, engine):
         captured.update(query=query, limit=limit, engine=engine)
-        return [{"title": "t", "url": "u", "snippet": "s"}]
+        return {"results": [{"title": "t", "url": "u", "snippet": "s"}], "parser_suspect": []}
 
-    monkeypatch.setattr(server.search, "search", fake_search)
+    monkeypatch.setattr(server.search, "search_detailed", fake_search)
     r = await server.handle_request({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
                                      "params": {"name": "web_search", "arguments": {"query": "hi", "engine": "bing"}}})
     # no limit given -> None (search() decides the full-page default), engine passed through

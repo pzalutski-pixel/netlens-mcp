@@ -147,6 +147,41 @@ KNOWN_TOOLS = {t["name"] for t in TOOLS}
 # ---------------------------------------------------------------------------
 
 
+# Content types that carry no extractable HTML text. Matched on the type the
+# server declared; the leading-bytes check is a fallback for servers that send
+# no Content-Type at all.
+_NON_HTML_TYPES = {
+    "application/pdf": "a PDF document",
+    "application/zip": "a ZIP archive",
+    "application/octet-stream": "binary data",
+    "application/epub+zip": "an EPUB document",
+    "application/msword": "a Word document",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "a Word document",
+    "application/vnd.ms-excel": "an Excel workbook",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "an Excel workbook",
+}
+_NON_HTML_PREFIXES = {"image/": "an image", "video/": "a video", "audio/": "an audio file",
+                      "font/": "a font file"}
+_BINARY_SIGNATURES = {"%PDF-": "a PDF document", "PK\x03\x04": "a ZIP-based file",
+                      "\x89PNG": "an image", "GIF8": "an image", "\xff\xd8\xff": "an image"}
+
+
+def _non_html_kind(content_type: str, body: str) -> str | None:
+    """Describe the payload if it isn't HTML, else None."""
+    ct = (content_type or "").split(";")[0].strip().lower()
+    if ct in _NON_HTML_TYPES:
+        return _NON_HTML_TYPES[ct]
+    for prefix, label in _NON_HTML_PREFIXES.items():
+        if ct.startswith(prefix):
+            return label
+    if ct in ("text/html", "application/xhtml+xml", "text/plain", "application/xml", "text/xml"):
+        return None
+    for sig, label in _BINARY_SIGNATURES.items():
+        if body.startswith(sig):
+            return label
+    return None
+
+
 def _cap(text: str, max_chars: int | None) -> str:
     if max_chars and len(text) > max_chars:
         return text[:max_chars] + f"\n\n_(truncated at {max_chars} characters)_"
@@ -163,10 +198,22 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
             limit = arguments.get("limit")
             limit = int(limit) if limit else None
             engine = arguments.get("engine")
-            results = await loop.run_in_executor(None, lambda: search.search(query, limit, engine))
-            if not results:
-                return tool_result(f"No results for: {query}")
-            return tool_result(json.dumps(results, indent=2))
+            found = await loop.run_in_executor(
+                None, lambda: search.search_detailed(query, limit, engine))
+            if not found["results"]:
+                msg = f"No results for: {query}"
+                if found["parser_suspect"]:
+                    # Distinguish "nothing matched" from "we could not read the
+                    # results page" — otherwise a broken scraper looks like a quiet
+                    # answer forever.
+                    msg += (
+                        f"\n\nNote: {', '.join(found['parser_suspect'])} returned a full page "
+                        f"that produced no parsable results, which usually means the engine "
+                        f"changed its markup and netlens needs updating — not that the query "
+                        f"has no matches."
+                    )
+                return tool_result(msg)
+            return tool_result(json.dumps(found["results"], indent=2))
 
         if name == "web_fetch":
             url = arguments["url"]
@@ -183,6 +230,18 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
             if mode == "raw":
                 body = f"<!-- {res['url']} (HTTP {status}) -->\n" + res["html"]
                 return tool_result(_cap(body, max_chars))
+
+            # Running a PDF, image or archive through an HTML parser emits binary
+            # noise that looks like a result. Decided from the Content-Type the
+            # server sent, not from the URL's extension.
+            kind = _non_html_kind(res.get("content_type", ""), res["html"])
+            if kind:
+                return tool_result(
+                    f"_Source: {res['url']}_\n\n"
+                    f"This URL returned {kind}, not an HTML page, so there is no text to "
+                    f"extract. netlens reads HTML; fetch it with a tool that understands "
+                    f"this format, or use mode='raw' to see the bytes."
+                )
 
             page = convert.page_to_markdown(res["html"], res["url"], mode=mode, links=links)
             # Surface a near-empty extraction rather than returning it as a success:
@@ -248,7 +307,26 @@ async def _read_line() -> bytes:
     return await loop.run_in_executor(None, sys.stdin.buffer.readline)
 
 
+async def _dispatch(msg: dict, write_lock: asyncio.Lock) -> None:
+    """Handle one request and write its response, serialising only the write."""
+    try:
+        response = await handle_request(msg)
+    except Exception as e:  # never let a handler kill the server
+        req_id = msg.get("id") if isinstance(msg, dict) else None
+        response = jsonrpc_error(req_id, -32603, f"Internal error: {e}")
+    if response is not None:
+        async with write_lock:
+            write_message(response)
+
+
 async def main():
+    # Requests are dispatched concurrently: a fetch can take seconds, and handling
+    # them one at a time would stall every other call — including pings — behind
+    # the slowest page. Responses carry their request id, so they may complete in
+    # any order; only the write is serialised, to keep messages from interleaving.
+    write_lock = asyncio.Lock()
+    tasks: set[asyncio.Task] = set()
+
     while True:
         raw = await _read_line()
         if not raw:
@@ -260,18 +338,16 @@ async def main():
         try:
             msg = json.loads(text.decode("utf-8-sig"))
         except (ValueError, UnicodeDecodeError):
-            write_message(jsonrpc_error(None, -32700, "Parse error"))
+            async with write_lock:
+                write_message(jsonrpc_error(None, -32700, "Parse error"))
             continue
 
-        try:
-            response = await handle_request(msg)
-        except Exception as e:  # never let a handler crash the loop
-            req_id = msg.get("id") if isinstance(msg, dict) else None
-            write_message(jsonrpc_error(req_id, -32603, f"Internal error: {e}"))
-            continue
+        task = asyncio.create_task(_dispatch(msg, write_lock))
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
 
-        if response is not None:
-            write_message(response)
+    if tasks:  # let in-flight work finish before exiting
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------

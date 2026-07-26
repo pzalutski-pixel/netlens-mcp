@@ -13,16 +13,22 @@ interactive JS challenges
 engine and are deliberately out of scope. We surface the HTTP status honestly.
 """
 
+import http.cookiejar
+import os
 import re
 import shutil
 import subprocess
 import urllib.request
 
-# A current desktop Chrome on Windows.
-USER_AGENT = (
+# A desktop Chrome on Windows. A User-Agent cannot be made self-maintaining: it
+# names a specific browser build, and a version that drifts far behind the real
+# Chrome release is itself a signal that the client is not a browser. Override it
+# without waiting for a release by setting NETLENS_USER_AGENT.
+_DEFAULT_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36"
 )
+USER_AGENT = os.environ.get("NETLENS_USER_AGENT") or _DEFAULT_USER_AGENT
 HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
     "Accept-Language": "en-US,en;q=0.9",
@@ -68,7 +74,10 @@ def _via_curl(url: str, timeout: int, max_bytes: int | None):
     curl = shutil.which("curl")
     if not curl:
         return None
-    cmd = [curl, "-sSL", "--compressed", "--max-time", str(timeout), "-A", USER_AGENT]
+    # -b "" turns on the cookie engine without reading a file, so cookies set
+    # during a redirect chain are sent on the following hops. Sites that bounce
+    # through a cookie-setting interstitial need this to reach the real page.
+    cmd = [curl, "-sSL", "--compressed", "-b", "", "--max-time", str(timeout), "-A", USER_AGENT]
     for k, v in HEADERS.items():
         cmd += ["-H", f"{k}: {v}"]
     # write-out (parsed by us) is appended after the body on stdout.
@@ -99,8 +108,12 @@ def _via_curl(url: str, timeout: int, max_bytes: int | None):
 
 
 def _via_urllib(url: str, timeout: int, max_bytes: int | None):
+    # Same reasoning as the curl path: keep cookies across the redirect chain.
+    opener = urllib.request.build_opener(
+        urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+    )
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **HEADERS})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with opener.open(req, timeout=timeout) as resp:
         content_type = resp.headers.get("Content-Type", "")
         raw = resp.read() if max_bytes is None else resp.read(max_bytes)
         truncated = max_bytes is not None and len(raw) == max_bytes
