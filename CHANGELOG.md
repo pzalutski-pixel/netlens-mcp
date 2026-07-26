@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.3] - 2026-07-26
 
 ### Added
 - **Read part of a long page.** `mode="outline"` returns a page's heading
@@ -41,9 +41,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - **Tables used for page layout produced unreadable output.** A table nested
   inside another had its cell contents rendered as Markdown and then escaped,
-  giving rows of escaped pipes wrapping more escaped pipes. A table is treated as
-  data only when its structure says so: nothing nested inside it, at least two
-  rows, at least two columns. Everything else renders inline.
+  giving rows of escaped pipes wrapping more escaped pipes. Listing pages were
+  affected differently: a story list rendered as a grid, one row per item. A table
+  is treated as data only when its structure says so — nothing nested inside it,
+  at least two rows and columns, and either header cells or full rows. Measured
+  across real pages before choosing the rule: data tables carried two to seven
+  header cells and no empty cells, while item lists had no headers and 40–57%
+  empty. Everything else renders inline. A discussion thread and a listing page
+  now read as prose with no escaped pipes, while an encyclopedia article keeps
+  all 51 of its real table rows.
 - **Response size was unbounded.** The cap existed as an argument and was never
   passed, so one large or hostile payload was downloaded and parsed in full. Reads
   are now capped (`NETLENS_MAX_BYTES`, default 10MB) and report truncation.
