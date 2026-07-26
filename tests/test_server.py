@@ -140,7 +140,7 @@ async def test_requests_are_handled_concurrently(monkeypatch):
     """A slow fetch must not block other calls behind it."""
     import asyncio as _a
 
-    async def slow(name, arguments):
+    async def slow(name, arguments, progress=None):
         await _a.sleep(0.3)
         return server.tool_result("slow done")
 
@@ -151,6 +151,67 @@ async def test_requests_are_handled_concurrently(monkeypatch):
              for i in range(5)]
     await _a.gather(*calls)
     assert _a.get_event_loop().time() - t0 < 1.0, "requests serialised instead of overlapping"
+
+
+async def test_progress_only_sent_when_client_asks(monkeypatch):
+    """A progressToken is how a client opts in; unrequested notifications are noise."""
+    sent = []
+    monkeypatch.setattr(server, "write_message", lambda m: sent.append(m))
+    monkeypatch.setattr(server.fetcher, "fetch",
+                        lambda url: {"url": url, "status": 200, "content_type": "text/html",
+                                     "html": "<html><body><main><p>Hi there.</p></main></body></html>"})
+
+    await server.handle_request({"jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                                 "params": {"name": "web_fetch", "arguments": {"url": "e.com"}}})
+    assert sent == [], "no token means no progress notifications"
+
+    await server.handle_request({"jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                                 "params": {"name": "web_fetch", "arguments": {"url": "e.com"},
+                                            "_meta": {"progressToken": "tok-1"}}})
+    notes = [m for m in sent if m.get("method") == "notifications/progress"]
+    assert notes, "a token means progress should be reported"
+    assert all(n["params"]["progressToken"] == "tok-1" for n in notes)
+    values = [n["params"]["progress"] for n in notes]
+    assert values == sorted(values) and len(set(values)) == len(values), \
+        "the spec requires progress to increase on every notification"
+
+
+async def test_request_timeout_is_bounded(monkeypatch):
+    """A target that never answers must not hold the request forever."""
+    import asyncio as _a
+    monkeypatch.setenv("NETLENS_REQUEST_TIMEOUT", "5")   # floor is 5
+    written = []
+    monkeypatch.setattr(server, "write_message", lambda m: written.append(m))
+
+    async def never(msg):
+        await _a.sleep(60)
+
+    monkeypatch.setattr(server, "handle_request", never)
+    monkeypatch.setattr(server, "_request_timeout", lambda: 0.05)
+    await server._dispatch({"jsonrpc": "2.0", "id": 40, "method": "tools/call"}, _a.Lock())
+    assert written and written[0]["error"]["code"] == -32603
+    assert "Timed out" in written[0]["error"]["message"]
+
+
+async def test_cancelled_request_gets_no_response(monkeypatch):
+    """The spec forbids answering a request the client cancelled."""
+    import asyncio as _a
+    written = []
+    monkeypatch.setattr(server, "write_message", lambda m: written.append(m))
+
+    async def slow(msg):
+        await _a.sleep(5)
+        return {"jsonrpc": "2.0", "id": 50, "result": {}}
+
+    monkeypatch.setattr(server, "handle_request", slow)
+    task = _a.create_task(server._dispatch({"jsonrpc": "2.0", "id": 50, "method": "tools/call"}, _a.Lock()))
+    await _a.sleep(0.05)
+    task.cancel()
+    try:
+        await task
+    except _a.CancelledError:
+        pass
+    assert written == [], "a cancelled request must produce no response"
 
 
 async def test_web_search_passes_engine_through(monkeypatch):

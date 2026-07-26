@@ -14,6 +14,7 @@ only). Also runnable as a CLI:
 
 import asyncio
 import json
+import os
 import sys
 from typing import Any
 
@@ -53,6 +54,30 @@ def jsonrpc_error(req_id: Any, code: int, message: str) -> dict:
 
 def tool_result(text: str, is_error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
+
+
+def write_notification(method: str, params: dict) -> None:
+    write_message({"jsonrpc": "2.0", "method": method, "params": params})
+
+
+def _progress_sender(token):
+    """Build a progress callback, or None when the client did not ask for one.
+
+    The spec requires the progress value to increase on every notification, so the
+    caller passes monotonically rising step numbers.
+    """
+    if token is None:
+        return None
+
+    def send(done: float, total: float | None, message: str = "") -> None:
+        params = {"progressToken": token, "progress": done}
+        if total is not None:
+            params["total"] = total
+        if message:
+            params["message"] = message
+        write_notification("notifications/progress", params)
+
+    return send
 
 
 # ---------------------------------------------------------------------------
@@ -219,10 +244,15 @@ def _cap(text: str, max_chars: int | None) -> str:
     return text
 
 
-async def handle_tool_call(name: str, arguments: dict) -> dict:
+async def handle_tool_call(name: str, arguments: dict, progress=None) -> dict:
     """Run a tool. Execution failures are returned as isError results (per spec);
-    an unknown tool name is handled as a protocol error by the router instead."""
+    an unknown tool name is handled as a protocol error by the router instead.
+
+    `progress`, when the client asked for it, is called with (done, total, message).
+    """
     loop = asyncio.get_event_loop()
+    if progress:
+        progress(1, 3, f"starting {name}")
     try:
         if name == "web_search":
             query = arguments["query"]
@@ -267,7 +297,11 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
 
             links = arguments.get("links", "inline")
 
+            if progress:
+                progress(2, 3, f"fetching {url}")
             res = await loop.run_in_executor(None, lambda: fetcher.fetch(url))
+            if progress:
+                progress(3, 3, "converting")
             status = res.get("status")
             warn = "" if (status is None or status < 400) else f"_(warning: HTTP {status})_\n\n"
 
@@ -366,7 +400,10 @@ async def handle_request(msg: dict) -> dict | None:
             return jsonrpc_error(
                 req_id, -32602,
                 f"{name} requires {' and '.join(repr(a) for a in missing)}")
-        result = await handle_tool_call(name, arguments)
+        # A client that wants progress says so with a token in the request meta;
+        # sending notifications it never asked for would be noise.
+        token = ((params.get("_meta") or {}).get("progressToken"))
+        result = await handle_tool_call(name, arguments, _progress_sender(token))
         return jsonrpc_response(req_id, result)
 
     return jsonrpc_error(req_id, -32601, f"Method not found: {method}")
@@ -382,12 +419,30 @@ async def _read_line() -> bytes:
     return await loop.run_in_executor(None, sys.stdin.buffer.readline)
 
 
+def _request_timeout() -> int:
+    """Ceiling on a single tool call. Without one, a server that never answers
+    holds a task for as long as the client is willing to wait."""
+    try:
+        return max(5, int(os.environ.get("NETLENS_REQUEST_TIMEOUT", "120")))
+    except ValueError:
+        return 120
+
+
 async def _dispatch(msg: dict, write_lock: asyncio.Lock) -> None:
     """Handle one request and write its response, serialising only the write."""
+    req_id = msg.get("id") if isinstance(msg, dict) else None
     try:
-        response = await handle_request(msg)
+        response = await asyncio.wait_for(handle_request(msg), timeout=_request_timeout())
+    except asyncio.CancelledError:
+        # Cancelled by the client. The spec forbids answering a cancelled request,
+        # so nothing is written; re-raise so the task ends as cancelled.
+        raise
+    except TimeoutError:
+        response = jsonrpc_error(
+            req_id, -32603,
+            f"Timed out after {_request_timeout()}s. Raise NETLENS_REQUEST_TIMEOUT "
+            f"if the target is simply slow.")
     except Exception as e:  # never let a handler kill the server
-        req_id = msg.get("id") if isinstance(msg, dict) else None
         response = jsonrpc_error(req_id, -32603, f"Internal error: {e}")
     if response is not None:
         async with write_lock:
@@ -400,7 +455,7 @@ async def main():
     # the slowest page. Responses carry their request id, so they may complete in
     # any order; only the write is serialised, to keep messages from interleaving.
     write_lock = asyncio.Lock()
-    tasks: set[asyncio.Task] = set()
+    inflight: dict[object, asyncio.Task] = {}
 
     while True:
         raw = await _read_line()
@@ -417,12 +472,24 @@ async def main():
                 write_message(jsonrpc_error(None, -32700, "Parse error"))
             continue
 
-        task = asyncio.create_task(_dispatch(msg, write_lock))
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
+        if msg.get("method") == "notifications/cancelled":
+            # Stop the work and send nothing: the spec is explicit that a cancelled
+            # request gets no response. A cancellation can arrive after the work
+            # finished, so an unknown id is ignored rather than treated as an error.
+            target = (msg.get("params") or {}).get("requestId")
+            task = inflight.get(target)
+            if task and not task.done():
+                task.cancel()
+            continue
 
-    if tasks:  # let in-flight work finish before exiting
-        await asyncio.gather(*tasks, return_exceptions=True)
+        req_id = msg.get("id")
+        task = asyncio.create_task(_dispatch(msg, write_lock))
+        if req_id is not None:
+            inflight[req_id] = task
+            task.add_done_callback(lambda t, k=req_id: inflight.pop(k, None))
+
+    if inflight:  # let in-flight work finish before exiting
+        await asyncio.gather(*inflight.values(), return_exceptions=True)
 
 
 # ---------------------------------------------------------------------------
