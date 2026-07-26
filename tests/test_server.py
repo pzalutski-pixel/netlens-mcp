@@ -36,7 +36,9 @@ async def test_tools_list_shape():
     tools = {t["name"]: t for t in r["result"]["tools"]}
     assert set(tools) == {"web_search", "web_fetch"}
     assert all("annotations" in t for t in tools.values())
-    assert tools["web_fetch"]["inputSchema"]["properties"]["mode"]["enum"] == ["article", "full", "raw"]
+    assert tools["web_fetch"]["inputSchema"]["properties"]["mode"]["enum"] == [
+        "article", "full", "raw", "outline"]
+    assert "section" in tools["web_fetch"]["inputSchema"]["properties"]
     assert "searxng" in tools["web_search"]["inputSchema"]["properties"]["engine"]["enum"]
 
 

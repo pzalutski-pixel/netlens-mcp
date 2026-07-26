@@ -37,7 +37,8 @@ _CHROME_TAGS = {"nav", "footer", "header", "aside"}
 
 _BLOCK_BREAK = {
     "p", "div", "section", "article", "main", "h1", "h2", "h3", "h4", "h5", "h6",
-    "ul", "ol", "li", "table", "tr", "blockquote", "pre", "header", "footer", "nav", "aside",
+    "ul", "ol", "li", "table", "tr", "td", "th", "blockquote", "pre",
+    "header", "footer", "nav", "aside",
 }
 
 
@@ -307,6 +308,43 @@ _RAIL_DENSITY = 0.8
 _NON_NAVIGABLE_SCHEMES = {"javascript", "data", "blob", "about"}
 
 
+def _rows_of(table: _Node) -> list[_Node]:
+    """<tr> descendants belonging to this table, not to a table nested inside it."""
+    rows: list[_Node] = []
+
+    def walk(n: _Node):
+        for c in n.children:
+            if c.tag == "tr":
+                rows.append(c)
+            elif c.tag == "table":
+                continue          # belongs to the nested table
+            elif c.tag is not None:
+                walk(c)
+
+    walk(table)
+    return rows
+
+
+def _is_layout_table(table: _Node) -> bool:
+    """True when a <table> is page scaffolding rather than tabular data.
+
+    Judged from structure, which is observable, rather than from class names.
+    A table holding another table is a layout container - data tables do not nest.
+    A single row or single column is a wrapper, not a grid.
+    """
+    def contains_table(n: _Node) -> bool:
+        return any(c.tag == "table" or (c.tag is not None and contains_table(c))
+                   for c in n.children)
+
+    if contains_table(table):
+        return True
+    rows = _rows_of(table)
+    if len(rows) < 2:
+        return True
+    widest = max((sum(1 for c in r.children if c.tag in ("td", "th")) for r in rows), default=0)
+    return widest < 2
+
+
 # A rail is by definition a *minority* of the region it sits in. On an index or
 # homepage the links are the content, so a block holding most of the region's text
 # is never a rail no matter how link-dense it is.
@@ -406,7 +444,14 @@ class _Writer:
             self.emit(self._link(text, href))
             return
         if tag == "table":
-            self.emit(_render_table(self._table_rows(node)))
+            if _is_layout_table(node):
+                # Render its contents inline instead: the cells are page regions,
+                # not data. Emitting them as a grid nests one table's pipes inside
+                # another's cells and escapes them, which is unreadable.
+                for c in node.children:
+                    self.walk(c)
+            else:
+                self.emit(_render_table(self._table_rows(node)))
             return
         if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
             self.emit("\n\n" + "#" * int(tag[1]) + " ")
@@ -463,17 +508,7 @@ class _Writer:
 
     def _table_rows(self, table: _Node) -> list[list[tuple]]:
         rows: list[list[tuple]] = []
-        trs: list[_Node] = []
-
-        def collect(n: _Node):  # document order, through tbody/thead wrappers
-            for c in n.children:
-                if c.tag == "tr":
-                    trs.append(c)
-                elif c.tag is not None:
-                    collect(c)
-
-        collect(table)
-        for tr in trs:
+        for tr in _rows_of(table):
             row = []
             for cell in tr.children:
                 if cell.tag in ("td", "th"):
@@ -581,6 +616,70 @@ def _write(node: _Node, base_url: str, page_url: str = "", links: str = "inline"
 def html_to_markdown(html: str, base_url: str = "") -> str:
     """Convert an HTML fragment or document to Markdown (no content selection)."""
     return _write(_parse(html), base_url)
+
+
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.M)
+
+
+def split_sections(markdown: str) -> list[dict]:
+    """Split rendered Markdown into sections at heading boundaries.
+
+    Returns [{level, title, body}] in document order. Text before the first
+    heading becomes an untitled level-0 section so nothing is lost.
+    """
+    marks = list(_HEADING_RE.finditer(markdown))
+    if not marks:
+        return [{"level": 0, "title": "", "body": markdown}]
+
+    sections = []
+    if markdown[:marks[0].start()].strip():
+        sections.append({"level": 0, "title": "", "body": markdown[:marks[0].start()].strip()})
+    for i, m in enumerate(marks):
+        end = marks[i + 1].start() if i + 1 < len(marks) else len(markdown)
+        sections.append({
+            "level": len(m.group(1)),
+            "title": m.group(2).strip(),
+            "body": markdown[m.start():end].strip(),
+        })
+    return sections
+
+
+def outline(markdown: str) -> str:
+    """An indented table of contents with each section's size.
+
+    Large pages cost the reader far more in headings-plus-prose than they do in
+    the part actually wanted; this lets a caller see the shape of a document and
+    ask for one section instead of all of it.
+    """
+    lines = []
+    for s in split_sections(markdown):
+        if not s["title"]:
+            continue
+        indent = "  " * max(0, s["level"] - 1)
+        lines.append(f"{indent}- {s['title']}  ({len(s['body']):,} chars)")
+    return "\n".join(lines)
+
+
+def select_section(markdown: str, wanted: str) -> str | None:
+    """One section and everything nested under it, matched on heading text.
+
+    Matching is case-insensitive and accepts a substring, because a caller
+    working from an outline will not reproduce punctuation exactly.
+    """
+    sections = split_sections(markdown)
+    needle = wanted.strip().lower()
+    for i, s in enumerate(sections):
+        if not s["title"]:
+            continue
+        title = s["title"].lower()
+        if title == needle or needle in title:
+            parts = [s["body"]]
+            for nxt in sections[i + 1:]:
+                if nxt["level"] <= s["level"] and nxt["title"]:
+                    break
+                parts.append(nxt["body"])   # a subsection of the match
+            return "\n\n".join(p for p in parts if p)
+    return None
 
 
 def page_to_markdown(html: str, url: str = "", mode: str = "article", links: str = "inline") -> dict:

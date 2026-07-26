@@ -300,6 +300,66 @@ def test_warning_does_not_assert_a_cause():
         assert cause in w, f"should present {cause} as one possibility among several"
 
 
+SECTIONED = """# Title
+
+Intro prose.
+
+## Install
+
+Install steps.
+
+### Windows
+
+Windows detail.
+
+## Usage
+
+Usage prose.
+"""
+
+
+def test_outline_lists_headings_with_sizes():
+    out = convert.outline(SECTIONED)
+    assert "Install" in out and "Usage" in out and "chars" in out
+    # nesting is shown by indentation
+    assert any(ln.startswith("    - Windows") or ln.startswith("  - Windows") for ln in out.splitlines())
+
+
+def test_select_section_includes_nested_subsections():
+    body = convert.select_section(SECTIONED, "Install")
+    assert "Install steps." in body
+    assert "Windows detail." in body     # nested under it
+    assert "Usage prose." not in body    # sibling section excluded
+
+
+def test_select_section_matches_case_insensitive_substring():
+    assert convert.select_section(SECTIONED, "usage") is not None
+    assert convert.select_section(SECTIONED, "INSTALL") is not None
+    assert convert.select_section(SECTIONED, "nothing here") is None
+
+
+def test_split_sections_keeps_text_before_first_heading():
+    md = "Leading text.\n\n# First\n\nBody."
+    parts = convert.split_sections(md)
+    assert parts[0]["level"] == 0 and "Leading text." in parts[0]["body"]
+
+
+def test_layout_tables_render_inline_not_as_grids():
+    """A table containing a table is page scaffolding; nesting grids is unreadable."""
+    html = ("<table><tr><td><table><tr><td>Inner A</td><td>Inner B</td></tr>"
+            "<tr><td>row2a</td><td>row2b</td></tr></table></td></tr></table>")
+    md = convert.html_to_markdown(html)
+    assert "\\|" not in md, "escaped pipes mean a table was nested inside a cell"
+    assert "Inner A" in md and "row2b" in md
+    assert "| Inner A | Inner B |" in md   # the real 2x2 table still renders
+
+
+def test_single_row_table_is_not_rendered_as_a_grid():
+    md = convert.html_to_markdown("<table><tr><td>just</td><td>a layout row</td></tr></table>")
+    assert "| --- |" not in md
+    assert "just" in md and "a layout row" in md
+
+
 def test_scripts_and_styles_dropped():
     html = "<html><body><main><script>evil()</script><style>.x{}</style><p>keep me</p></main></body></html>"
     out = convert.page_to_markdown(html, mode="article")["markdown"]

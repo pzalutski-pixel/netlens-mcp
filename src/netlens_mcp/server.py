@@ -117,8 +117,20 @@ TOOLS = [
                 "url": {"type": "string", "description": "The URL to fetch (scheme optional; https assumed)"},
                 "mode": {
                     "type": "string",
-                    "enum": ["article", "full", "raw"],
-                    "description": "article=main content only (default), full=whole body, raw=unconverted HTML",
+                    "enum": ["article", "full", "raw", "outline"],
+                    "description": (
+                        "article=main content only (default), full=whole body, "
+                        "raw=unconverted HTML, outline=heading structure with each "
+                        "section's size, for deciding what to request"
+                    ),
+                },
+                "section": {
+                    "type": "string",
+                    "description": (
+                        "Return only the section with this heading, plus anything nested "
+                        "under it. Matched case-insensitively on a substring. Use "
+                        "mode='outline' first to see what a long page contains."
+                    ),
                 },
                 "links": {
                     "type": "string",
@@ -224,6 +236,7 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
         if name == "web_fetch":
             url = arguments["url"]
             mode = arguments.get("mode", "article")
+            section = arguments.get("section")
             max_chars = arguments.get("max_chars")
             max_chars = int(max_chars) if max_chars else None
 
@@ -249,11 +262,33 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
                     f"this format, or use mode='raw' to see the bytes."
                 )
 
-            page = convert.page_to_markdown(res["html"], res["url"], mode=mode, links=links)
+            render_mode = "article" if mode == "outline" else mode
+            page = convert.page_to_markdown(res["html"], res["url"], mode=render_mode, links=links)
             # Surface a near-empty extraction rather than returning it as a success:
             # an agent cannot tell an empty result from a genuinely empty page.
             if page["warning"]:
                 warn += f"_(note: {page['warning']})_\n\n"
+
+            if mode == "outline":
+                toc = convert.outline(page["markdown"])
+                if not toc:
+                    return tool_result(
+                        warn + f"_Source: {res['url']}_\n\nThis page has no headings to "
+                        f"outline ({len(page['markdown']):,} characters total). Fetch it "
+                        f"without mode='outline' to read it.")
+                return tool_result(_cap(
+                    warn + f"# Outline of {res['url']}\n\n{toc}\n\n"
+                    f"_Total {len(page['markdown']):,} characters. Request one part with "
+                    f"the 'section' argument._", max_chars))
+
+            if section:
+                body = convert.select_section(page["markdown"], section)
+                if body is None:
+                    available = convert.outline(page["markdown"]) or "(no headings)"
+                    return tool_result(
+                        f"No section matching {section!r}. Available:\n\n{available}")
+                return tool_result(_cap(warn + body, max_chars))
+
             return tool_result(_cap(warn + page["markdown"], max_chars))
 
         # Unreachable: router validates the name first.
