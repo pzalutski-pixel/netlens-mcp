@@ -142,12 +142,22 @@ ENGINES = {
 
 
 def _searxng(query: str, limit: int) -> list[dict]:
-    """Query a SearXNG JSON endpoint (URL from NETLENS_SEARXNG_URL)."""
+    """Query a SearXNG JSON endpoint (URL from NETLENS_SEARXNG_URL).
+
+    A self-hosted instance is usually on the local network, where "unreachable"
+    means the box is off rather than the internet being slow. It is tried first in
+    auto mode, so it must fail fast: a long timeout here delays every search.
+    Tune with NETLENS_SEARXNG_TIMEOUT (seconds).
+    """
     base = os.environ.get("NETLENS_SEARXNG_URL")
     if not base:
         return []
+    try:
+        timeout = max(1, int(os.environ.get("NETLENS_SEARXNG_TIMEOUT", "8")))
+    except ValueError:
+        timeout = 8
     url = base.rstrip("/") + "/search?" + urllib.parse.urlencode({"q": query, "format": "json"})
-    res = fetcher.fetch(url)
+    res = fetcher.fetch(url, timeout=timeout, connect_timeout=min(3, timeout))
     if res.get("status") and res["status"] >= 400:
         return []
     try:

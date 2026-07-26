@@ -119,7 +119,20 @@ Pick per call with the `engine` argument, or set a default with
 | Environment Variable | Default | Description |
 |---|---|---|
 | `NETLENS_SEARCH_ENGINE` | `auto` | Default search backend |
-| `NETLENS_SEARXNG_URL` | — | SearXNG base URL for `engine=searxng` |
+| `NETLENS_SEARXNG_URL` | — | SearXNG base URL, e.g. `http://192.168.1.10:8888` |
+| `NETLENS_SEARXNG_TIMEOUT` | `8` | Seconds before an unreachable SearXNG is skipped |
+| `NETLENS_USER_AGENT` | Chrome UA | Override the request User-Agent |
+
+### Self-hosted SearXNG
+
+Point `NETLENS_SEARXNG_URL` at an instance with the JSON API enabled (`search.formats`
+must include `json` in its `settings.yml`). It is then tried **first** in `auto` mode,
+which removes the HTML scraping — and the rate limiting that comes with it — from the
+common path.
+
+Because it is tried first, it must fail fast when the box is off: the connect timeout
+is bounded separately so an unreachable instance is skipped in a few seconds rather
+than stalling every search, and the skip is reported in the result.
 
 ## How it works
 

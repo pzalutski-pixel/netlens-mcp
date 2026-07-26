@@ -70,7 +70,7 @@ def _decode(body: bytes, content_type: str) -> str:
         return body.decode("utf-8", "replace")
 
 
-def _via_curl(url: str, timeout: int, max_bytes: int | None):
+def _via_curl(url: str, timeout: int, max_bytes: int | None, connect_timeout: int | None = None):
     curl = shutil.which("curl")
     if not curl:
         return None
@@ -78,6 +78,11 @@ def _via_curl(url: str, timeout: int, max_bytes: int | None):
     # during a redirect chain are sent on the following hops. Sites that bounce
     # through a cookie-setting interstitial need this to reach the real page.
     cmd = [curl, "-sSL", "--compressed", "-b", "", "--max-time", str(timeout), "-A", USER_AGENT]
+    if connect_timeout:
+        # Separate from --max-time: a host that is simply unreachable should fail
+        # in seconds. Without this, a black-holed address (powered-off box,
+        # dropped packets) burns the whole timeout before anything else is tried.
+        cmd += ["--connect-timeout", str(connect_timeout)]
     for k, v in HEADERS.items():
         cmd += ["-H", f"{k}: {v}"]
     # write-out (parsed by us) is appended after the body on stdout.
@@ -121,18 +126,22 @@ def _via_urllib(url: str, timeout: int, max_bytes: int | None):
     return _decode(raw, content_type), status, content_type, truncated
 
 
-def fetch(url: str, timeout: int = 30, max_bytes: int | None = None) -> dict:
+def fetch(url: str, timeout: int = 30, max_bytes: int | None = None,
+          connect_timeout: int | None = None) -> dict:
     """Fetch a URL with browser-like headers.
 
     Returns {url, status, content_type, html, truncated}. `status` is the HTTP
     status (or None if the transport couldn't report one); callers should check
-    it rather than assume success.
+    it rather than assume success. `connect_timeout` bounds how long an
+    unreachable host may stall before the caller can move on.
     """
     if not url.lower().startswith(("http://", "https://")):
         url = "https://" + url
-    result = _via_curl(url, timeout, max_bytes)
+    result = _via_curl(url, timeout, max_bytes, connect_timeout)
     if result is None:
-        result = _via_urllib(url, timeout, max_bytes)
+        # urllib has no separate connect timeout; the smaller bound applies to the
+        # whole request, which is the safe direction for an unreachable host.
+        result = _via_urllib(url, min(timeout, connect_timeout or timeout), max_bytes)
     html, status, content_type, truncated = result
     return {
         "url": url,
