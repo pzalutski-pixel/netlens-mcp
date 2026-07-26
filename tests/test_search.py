@@ -108,21 +108,38 @@ def test_search_falls_through_to_next_engine(monkeypatch):
     assert calls == ["duckduckgo", "mojeek"]  # order is ddg -> mojeek -> bing; stops at mojeek
 
 
-def test_full_page_yielding_nothing_is_flagged_as_parser_breakage(monkeypatch):
-    """Distinguish 'no matches' from 'the markup changed and we cannot parse it'."""
-    monkeypatch.setattr(search, "_run_engine", lambda name, q, limit: ([], 80_000))
+def test_every_engine_attempt_is_recorded(monkeypatch):
+    """Falling through to another engine must never be an invisible decision."""
+    monkeypatch.setattr(search, "_run_engine",
+                        lambda name, q, limit: ([], "served a full page with no parsable results"))
     monkeypatch.delenv("NETLENS_SEARXNG_URL", raising=False)
     monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)
     out = search.search_detailed("q")
-    assert out["results"] == []
-    assert out["unparsed"] == list(search.DEFAULT_ORDER)
+    assert out["results"] == [] and out["engine"] is None
+    assert [a["engine"] for a in out["attempts"]] == list(search.DEFAULT_ORDER)
+    assert all("no parsable results" in a["outcome"] for a in out["attempts"])
 
 
-def test_empty_page_is_not_flagged_as_parser_breakage(monkeypatch):
-    monkeypatch.setattr(search, "_run_engine", lambda name, q, limit: ([], 0))
+def test_successful_search_reports_which_engine_answered(monkeypatch):
+    def fake(name, query, limit):
+        if name == "duckduckgo":
+            return [], "HTTP 202"
+        return [{"title": "t", "url": "u", "snippet": ""}], "ok"
+
+    monkeypatch.setattr(search, "_run_engine", fake)
     monkeypatch.delenv("NETLENS_SEARXNG_URL", raising=False)
     monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)
-    assert search.search_detailed("q")["unparsed"] == []
+    out = search.search_detailed("q")
+    assert out["engine"] == "mojeek"
+    # the throttled first engine is still visible to the caller
+    assert out["attempts"][0] == {"engine": "duckduckgo", "outcome": "HTTP 202"}
+
+
+def test_non_200_is_not_parsed(monkeypatch):
+    """A 202 is the server saying something other than 'here is your page'."""
+    monkeypatch.setattr(search.fetcher, "fetch",
+                        lambda url, **k: {"status": 202, "html": "x" * 50_000})
+    assert search._run_engine("duckduckgo", "q", 8) == ([], "HTTP 202")
 
 
 def test_engine_exception_falls_through_to_next(monkeypatch):
@@ -163,8 +180,8 @@ def test_engine_errors_are_recorded_not_swallowed(monkeypatch):
     monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)
     out = search.search_detailed("q")
     assert out["results"] == []
-    assert len(out["errored"]) == len(search.DEFAULT_ORDER)
-    assert all("ValueError" in e for e in out["errored"])
+    assert len(out["attempts"]) == len(search.DEFAULT_ORDER)
+    assert all("ValueError" in a["outcome"] for a in out["attempts"])
 
 
 def test_searxng_parses_json(monkeypatch):
@@ -177,7 +194,7 @@ def test_searxng_parses_json(monkeypatch):
 
 def test_engine_error_status_yields_no_results(monkeypatch):
     monkeypatch.setattr(search.fetcher, "fetch", lambda url, **k: {"status": 503, "html": "nope"})
-    assert search._run_engine("duckduckgo", "q", 8) == ([], 0)
+    assert search._run_engine("duckduckgo", "q", 8) == ([], "HTTP 503")
 
 
 def _capture_cap(monkeypatch):

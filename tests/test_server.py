@@ -1,5 +1,7 @@
 """Tests for the MCP request router / JSON-RPC handling (spec conformance)."""
 
+import json
+
 from netlens_mcp import server
 
 
@@ -106,14 +108,30 @@ async def test_pdf_returns_explanation_not_binary(monkeypatch):
     assert "/Type /XObject" not in text, "binary payload must not be emitted as content"
 
 
-async def test_broken_search_parser_is_reported(monkeypatch):
-    """A full results page that parses to nothing means the scraper broke."""
-    monkeypatch.setattr(server.search, "search_detailed",
-                        lambda q, limit, engine: {"results": [], "unparsed": ["bing"], "errored": []})
+async def test_no_results_reports_what_each_engine_did(monkeypatch):
+    monkeypatch.setattr(server.search, "search_detailed", lambda q, limit, engine: {
+        "results": [], "engine": None,
+        "attempts": [{"engine": "bing", "outcome": "served a full page with no parsable results"}]})
     r = await server.handle_request({"jsonrpc": "2.0", "id": 21, "method": "tools/call",
                                      "params": {"name": "web_search", "arguments": {"query": "x"}}})
-    text = r["result"]["content"][0]["text"]
-    assert "changed its markup" in text and "bing" in text
+    payload = json.loads(r["result"]["content"][0]["text"])
+    assert payload["results"] == []
+    assert payload["engines_skipped"][0]["engine"] == "bing"
+    assert "note" in payload
+
+
+async def test_throttled_engine_is_visible_even_when_search_succeeds(monkeypatch):
+    """Falling through must be reported, not decided silently on the caller's behalf."""
+    monkeypatch.setattr(server.search, "search_detailed", lambda q, limit, engine: {
+        "results": [{"title": "t", "url": "u", "snippet": "s"}], "engine": "mojeek",
+        "attempts": [{"engine": "duckduckgo", "outcome": "HTTP 202"},
+                     {"engine": "mojeek", "outcome": "ok"}]})
+    r = await server.handle_request({"jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                                     "params": {"name": "web_search", "arguments": {"query": "x"}}})
+    payload = json.loads(r["result"]["content"][0]["text"])
+    assert payload["engine"] == "mojeek"
+    assert payload["engines_skipped"] == [{"engine": "duckduckgo", "outcome": "HTTP 202"}]
+    assert "note" not in payload          # results were found; no advisory needed
 
 
 async def test_requests_are_handled_concurrently(monkeypatch):
@@ -138,7 +156,8 @@ async def test_web_search_passes_engine_through(monkeypatch):
 
     def fake_search(query, limit, engine):
         captured.update(query=query, limit=limit, engine=engine)
-        return {"results": [{"title": "t", "url": "u", "snippet": "s"}], "unparsed": [], "errored": []}
+        return {"results": [{"title": "t", "url": "u", "snippet": "s"}], "engine": "bing",
+                "attempts": [{"engine": "bing", "outcome": "ok"}]}
 
     monkeypatch.setattr(server.search, "search_detailed", fake_search)
     r = await server.handle_request({"jsonrpc": "2.0", "id": 9, "method": "tools/call",

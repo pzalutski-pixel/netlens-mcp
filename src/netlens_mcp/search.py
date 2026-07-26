@@ -160,25 +160,32 @@ def _searxng(query: str, limit: int) -> list[dict]:
     ]
 
 
-def _run_engine(name: str, query: str, limit: int) -> tuple[list[dict], int]:
-    """Run one engine. Returns (results, served_page_chars).
+def _run_engine(name: str, query: str, limit: int) -> tuple[list[dict], str]:
+    """Run one engine. Returns (results, outcome).
 
-    The page size is reported so the caller can tell "the engine had nothing" from
-    "the engine served a full page we failed to parse" — these look identical from
-    the results alone, and the second one is a broken scraper.
+    `outcome` records what was observed, not what it means: an HTTP status, or
+    that a full page produced nothing parsable. Whether that is throttling, a
+    markup change or a genuine absence of matches is not knowable from here.
     """
     if name == "searxng":
-        return _searxng(query, limit), 0
+        results = _searxng(query, limit)
+        return results, "ok" if results else "no results"
+
     build, parse = ENGINES[name]
     res = fetcher.fetch(build(query))
     status = res.get("status")
     # Only 200 delivers the resource. A GET answered with another 2xx — 202 in
-    # particular — is not the results page, it is the server saying something else
-    # (soft rate-limiting is commonly served this way), and parsing it is pointless.
+    # particular — is not the results page but the server saying something else,
+    # and throttling is commonly served that way. Parsing it is pointless.
     if status is not None and status != 200:
-        return [], 0
+        return [], f"HTTP {status}"
+
     html = res.get("html") or ""
-    return parse(html, limit), len(html)
+    results = parse(html, limit)
+    if results:
+        return results, "ok"
+    return [], ("served a full page with no parsable results"
+                if len(html) > _SUBSTANTIAL_PAGE else "no results")
 
 
 def available_engines() -> list[str]:
@@ -201,31 +208,28 @@ def _resolve_order(engine: str | None) -> tuple[str, ...]:
 def search_detailed(query: str, limit: int | None = None, engine: str | None = None) -> dict:
     """Search and report how the attempt went, not just the results.
 
-    Returns {results, unparsed}. `unparsed` lists engines that answered 200 with a
-    substantial page yet yielded nothing. That is worth surfacing because it is
-    indistinguishable from "no matches" in the results alone, but the cause is not
-    knowable from here — the markup may have changed under the scraper, or the
-    engine may be blocking this client. Report the observation, not a diagnosis.
+    Returns {results, engine, attempts}. `attempts` records every engine tried and
+    what happened to it, so moving to the next engine is never an invisible
+    decision: a caller that got results from the third engine can see that the
+    first was throttled and pin a different one if that matters to them.
     """
     cap = min(limit, SAFETY_MAX_RESULTS) if (limit and limit > 0) else SAFETY_MAX_RESULTS
-    unparsed: list[str] = []
-    errored: list[str] = []
+    attempts: list[dict] = []
 
     for name in _resolve_order(engine):
         try:
-            results, page_chars = _run_engine(name, query, cap)
+            results, outcome = _run_engine(name, query, cap)
         except Exception as e:
             # A failure on one engine must not abandon the chain — that is the whole
             # point of having one. But swallowing it entirely would hide a genuine
             # bug behind an innocent-looking "no results", so it is recorded.
-            errored.append(f"{name} ({type(e).__name__})")
+            attempts.append({"engine": name, "outcome": f"error: {type(e).__name__}"})
             continue
+        attempts.append({"engine": name, "outcome": outcome})
         if results:
-            return {"results": results, "unparsed": unparsed, "errored": errored}
-        if page_chars > _SUBSTANTIAL_PAGE:
-            unparsed.append(name)
+            return {"results": results, "engine": name, "attempts": attempts}
 
-    return {"results": [], "unparsed": unparsed, "errored": errored}
+    return {"results": [], "engine": None, "attempts": attempts}
 
 
 # A results page this large that yields nothing was served fine and parsed badly.

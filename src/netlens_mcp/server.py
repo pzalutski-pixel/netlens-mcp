@@ -201,22 +201,25 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
             engine = arguments.get("engine")
             found = await loop.run_in_executor(
                 None, lambda: search.search_detailed(query, limit, engine))
+            # Always report which engine answered and what happened to the ones
+            # tried before it. Falling through to another engine is a decision the
+            # caller should see rather than one made silently on their behalf.
+            payload = {
+                "query": query,
+                "engine": found["engine"],
+                "results": found["results"],
+            }
+            skipped = [a for a in found["attempts"] if a["outcome"] != "ok"]
+            if skipped:
+                payload["engines_skipped"] = skipped
             if not found["results"]:
-                msg = f"No results for: {query}"
-                if found["unparsed"]:
-                    # "Nothing matched" and "we could not read the results page"
-                    # look identical in the results alone, so say which happened —
-                    # without claiming to know why, since from here we cannot.
-                    msg += (
-                        f"\n\nNote: {', '.join(found['unparsed'])} served a full page that "
-                        f"produced no parsable results, so this may not mean the query has no "
-                        f"matches. The engine may have changed its markup, or may be limiting "
-                        f"this client. Try another engine with the 'engine' argument."
-                    )
-                if found["errored"]:
-                    msg += f"\n\nNote: these engines failed outright: {', '.join(found['errored'])}."
-                return tool_result(msg)
-            return tool_result(json.dumps(found["results"], indent=2))
+                payload["note"] = (
+                    "No results. An engine reporting an HTTP status or a full page with "
+                    "no parsable results may be limiting this client or may have changed "
+                    "its markup — that cannot be determined from the response. Pin a "
+                    "specific backend with the 'engine' argument, or configure SearXNG."
+                )
+            return tool_result(json.dumps(payload, indent=2))
 
         if name == "web_fetch":
             url = arguments["url"]
