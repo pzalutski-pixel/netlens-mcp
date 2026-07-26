@@ -19,10 +19,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -34,3 +34,9 @@ jobs:
 
       - name: Run tests
         run: python -m pytest -q
+
+      # Exercises the built server over stdio the way a client does. The unit
+      # suite tests functions; every defect that reached a release so far was
+      # invisible to it and obvious the moment the tool was actually run.
+      - name: Smoke test the server
+        run: python tests/smoke_mcp.py
