@@ -354,6 +354,34 @@ def test_layout_tables_render_inline_not_as_grids():
     assert "| Inner A | Inner B |" in md   # the real 2x2 table still renders
 
 
+def test_item_list_in_a_table_is_not_rendered_as_a_grid():
+    """No header cells plus many blank cells means a list laid out in a table.
+
+    Measured on real pages: data tables carried header cells and no empty cells;
+    item lists had neither headers nor full rows.
+    """
+    html = """<table>
+      <tr><td>1.</td><td></td><td>First story title</td></tr>
+      <tr><td></td><td></td><td>120 points by alice</td></tr>
+      <tr><td>2.</td><td></td><td>Second story title</td></tr>
+      <tr><td></td><td></td><td>98 points by bob</td></tr>
+    </table>"""
+    md = convert.html_to_markdown(html)
+    assert "| --- |" not in md, "an item list should not render as a grid"
+    assert "First story title" in md and "98 points by bob" in md
+
+
+def test_data_table_without_headers_is_still_a_table():
+    """Only the combination disqualifies: full rows survive without <th>."""
+    html = """<table>
+      <tr><td>alpha</td><td>1</td></tr>
+      <tr><td>beta</td><td>2</td></tr>
+      <tr><td>gamma</td><td>3</td></tr>
+    </table>"""
+    md = convert.html_to_markdown(html)
+    assert "| --- | --- |" in md and "| beta | 2 |" in md
+
+
 def test_single_row_table_is_not_rendered_as_a_grid():
     md = convert.html_to_markdown("<table><tr><td>just</td><td>a layout row</td></tr></table>")
     assert "| --- |" not in md

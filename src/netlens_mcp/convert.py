@@ -325,6 +325,14 @@ def _rows_of(table: _Node) -> list[_Node]:
     return rows
 
 
+# A grid with no header cells and a large share of blank cells is a list of items
+# laid out in a table, not tabular data. Measured across real pages: genuine data
+# tables carried 2-7 header cells and no empty cells at all, while item lists had
+# no header cells and 40-57% empty. Both signals are required, so a data table
+# that happens to use <td> for its headers is not discarded for a few gaps.
+_LIST_EMPTY_SHARE = 0.25
+
+
 def _is_layout_table(table: _Node) -> bool:
     """True when a <table> is page scaffolding rather than tabular data.
 
@@ -341,8 +349,17 @@ def _is_layout_table(table: _Node) -> bool:
     rows = _rows_of(table)
     if len(rows) < 2:
         return True
+
+    cells = [c for r in rows for c in r.children if c.tag in ("td", "th")]
+    if not cells:
+        return True
     widest = max((sum(1 for c in r.children if c.tag in ("td", "th")) for r in rows), default=0)
-    return widest < 2
+    if widest < 2:
+        return True
+
+    has_headers = any(c.tag == "th" for c in cells)
+    empty_share = sum(1 for c in cells if _stats(c)[0] == 0) / len(cells)
+    return not has_headers and empty_share > _LIST_EMPTY_SHARE
 
 
 # A rail is by definition a *minority* of the region it sits in. On an index or
