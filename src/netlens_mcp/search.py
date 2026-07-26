@@ -141,8 +141,13 @@ ENGINES = {
 }
 
 
-def _searxng(query: str, limit: int) -> list[dict]:
+def _searxng(query: str, limit: int, page: int = 1, time_range: str | None = None,
+             categories: str | None = None) -> tuple[list[dict], dict]:
     """Query a SearXNG JSON endpoint (URL from NETLENS_SEARXNG_URL).
+
+    Returns (results, extras). `extras` carries the direct answers, infoboxes and
+    suggestions SearXNG assembles from its upstreams — material a scraped results
+    page does not expose, and which often answers the question outright.
 
     A self-hosted instance is usually on the local network, where "unreachable"
     means the box is off rather than the internet being slow. It is tried first in
@@ -151,35 +156,66 @@ def _searxng(query: str, limit: int) -> list[dict]:
     """
     base = os.environ.get("NETLENS_SEARXNG_URL")
     if not base:
-        return []
+        return [], {}
     try:
         timeout = max(1, int(os.environ.get("NETLENS_SEARXNG_TIMEOUT", "8")))
     except ValueError:
         timeout = 8
-    url = base.rstrip("/") + "/search?" + urllib.parse.urlencode({"q": query, "format": "json"})
+
+    params = {"q": query, "format": "json"}
+    if page and page > 1:
+        params["pageno"] = str(page)
+    if time_range:
+        params["time_range"] = time_range
+    if categories:
+        params["categories"] = categories
+
+    url = base.rstrip("/") + "/search?" + urllib.parse.urlencode(params)
     res = fetcher.fetch(url, timeout=timeout, connect_timeout=min(3, timeout))
     if res.get("status") and res["status"] >= 400:
-        return []
+        return [], {}
     try:
         data = json.loads(res["html"])
     except (ValueError, TypeError):
-        return []
-    return [
+        return [], {}
+
+    results = [
         {"title": r.get("title", ""), "url": r.get("url", ""), "snippet": r.get("content", "")}
         for r in data.get("results", [])[:limit]
     ]
+    extras: dict = {}
+    answers = [a.get("answer") for a in data.get("answers", []) if isinstance(a, dict) and a.get("answer")]
+    if answers:
+        extras["answers"] = answers
+    if data.get("infoboxes"):
+        extras["infoboxes"] = [
+            {"title": b.get("infobox", ""), "content": b.get("content", ""), "url": b.get("id", "")}
+            for b in data["infoboxes"][:3]
+        ]
+    if data.get("suggestions"):
+        extras["suggestions"] = data["suggestions"][:8]
+    return results, extras
 
 
-def _run_engine(name: str, query: str, limit: int) -> tuple[list[dict], str]:
-    """Run one engine. Returns (results, outcome).
+def _run_engine(name: str, query: str, limit: int, page: int = 1,
+                time_range: str | None = None,
+                categories: str | None = None) -> tuple[list[dict], str, dict]:
+    """Run one engine. Returns (results, outcome, extras).
 
     `outcome` records what was observed, not what it means: an HTTP status, or
     that a full page produced nothing parsable. Whether that is throttling, a
     markup change or a genuine absence of matches is not knowable from here.
     """
     if name == "searxng":
-        results = _searxng(query, limit)
-        return results, "ok" if results else "no results"
+        results, extras = _searxng(query, limit, page, time_range, categories)
+        return results, ("ok" if results else "no results"), extras
+
+    # The scraped engines expose one page of results and no filtering that can be
+    # relied on. Saying so beats accepting the argument and ignoring it.
+    unsupported = [n for n, v in (("page", page > 1), ("time_range", time_range),
+                                  ("categories", categories)) if v]
+    if unsupported:
+        return [], f"does not support {', '.join(unsupported)} (SearXNG only)", {}
 
     build, parse = ENGINES[name]
     res = fetcher.fetch(build(query))
@@ -188,14 +224,14 @@ def _run_engine(name: str, query: str, limit: int) -> tuple[list[dict], str]:
     # particular — is not the results page but the server saying something else,
     # and throttling is commonly served that way. Parsing it is pointless.
     if status is not None and status != 200:
-        return [], f"HTTP {status}"
+        return [], f"HTTP {status}", {}
 
     html = res.get("html") or ""
     results = parse(html, limit)
     if results:
-        return results, "ok"
+        return results, "ok", {}
     return [], ("served a full page with no parsable results"
-                if len(html) > _SUBSTANTIAL_PAGE else "no results")
+                if len(html) > _SUBSTANTIAL_PAGE else "no results"), {}
 
 
 def available_engines() -> list[str]:
@@ -215,7 +251,9 @@ def _resolve_order(engine: str | None) -> tuple[str, ...]:
     return DEFAULT_ORDER
 
 
-def search_detailed(query: str, limit: int | None = None, engine: str | None = None) -> dict:
+def search_detailed(query: str, limit: int | None = None, engine: str | None = None,
+                    page: int = 1, time_range: str | None = None,
+                    categories: str | None = None) -> dict:
     """Search and report how the attempt went, not just the results.
 
     Returns {results, engine, attempts}. `attempts` records every engine tried and
@@ -228,7 +266,7 @@ def search_detailed(query: str, limit: int | None = None, engine: str | None = N
 
     for name in _resolve_order(engine):
         try:
-            results, outcome = _run_engine(name, query, cap)
+            results, outcome, extras = _run_engine(name, query, cap, page, time_range, categories)
         except Exception as e:
             # A failure on one engine must not abandon the chain — that is the whole
             # point of having one. But swallowing it entirely would hide a genuine
@@ -237,9 +275,9 @@ def search_detailed(query: str, limit: int | None = None, engine: str | None = N
             continue
         attempts.append({"engine": name, "outcome": outcome})
         if results:
-            return {"results": results, "engine": name, "attempts": attempts}
+            return {"results": results, "engine": name, "attempts": attempts, "extras": extras}
 
-    return {"results": [], "engine": None, "attempts": attempts}
+    return {"results": [], "engine": None, "attempts": attempts, "extras": {}}
 
 
 # A results page this large that yields nothing was served fine and parsed badly.

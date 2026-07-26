@@ -87,8 +87,26 @@ TOOLS = [
                     "type": "string",
                     "enum": ["auto", "duckduckgo", "bing", "mojeek", "searxng"],
                     "description": (
-                        "Search backend (default 'auto' = try DuckDuckGo, then Bing, then Mojeek). "
-                        "'searxng' needs NETLENS_SEARXNG_URL set to a SearXNG instance."
+                        "Search backend. 'auto' (default) tries SearXNG first when configured, "
+                        "then DuckDuckGo, Mojeek, Bing. 'searxng' needs NETLENS_SEARXNG_URL."
+                    ),
+                },
+                "page": {
+                    "type": "integer",
+                    "description": (
+                        "Result page, 1-based. SearXNG only — the scraped engines serve one "
+                        "page and are reported as not supporting this rather than ignoring it."
+                    ),
+                },
+                "time_range": {
+                    "type": "string",
+                    "enum": ["day", "week", "month", "year"],
+                    "description": "Restrict to recent results. SearXNG only.",
+                },
+                "categories": {
+                    "type": "string",
+                    "description": (
+                        "SearXNG category filter, e.g. 'it', 'science', 'news'. SearXNG only."
                     ),
                 },
             },
@@ -211,8 +229,12 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
             limit = arguments.get("limit")
             limit = int(limit) if limit else None
             engine = arguments.get("engine")
+            page = int(arguments.get("page") or 1)
+            time_range = arguments.get("time_range")
+            categories = arguments.get("categories")
             found = await loop.run_in_executor(
-                None, lambda: search.search_detailed(query, limit, engine))
+                None, lambda: search.search_detailed(
+                    query, limit, engine, page, time_range, categories))
             # Always report which engine answered and what happened to the ones
             # tried before it. Falling through to another engine is a decision the
             # caller should see rather than one made silently on their behalf.
@@ -224,6 +246,9 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
             skipped = [a for a in found["attempts"] if a["outcome"] != "ok"]
             if skipped:
                 payload["engines_skipped"] = skipped
+            # Direct answers, infoboxes and suggestions from SearXNG. A scraped
+            # results page does not carry these, and they often answer outright.
+            payload.update(found.get("extras") or {})
             if not found["results"]:
                 payload["note"] = (
                     "No results. An engine reporting an HTTP status or a full page with "

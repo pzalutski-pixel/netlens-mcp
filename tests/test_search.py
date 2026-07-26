@@ -94,11 +94,11 @@ def test_resolve_order_prefers_searxng_when_configured(monkeypatch):
 def test_search_falls_through_to_next_engine(monkeypatch):
     calls = []
 
-    def fake_run(name, query, limit):
+    def fake_run(name, query, limit, *a, **k):
         calls.append(name)
         if name == "duckduckgo":
-            return [], 0
-        return [{"title": "hit", "url": "u", "snippet": ""}], 5000
+            return [], "no results", {}
+        return [{"title": "hit", "url": "u", "snippet": ""}], "ok", {}
 
     monkeypatch.setattr(search, "_run_engine", fake_run)
     monkeypatch.delenv("NETLENS_SEARXNG_URL", raising=False)
@@ -110,8 +110,8 @@ def test_search_falls_through_to_next_engine(monkeypatch):
 
 def test_every_engine_attempt_is_recorded(monkeypatch):
     """Falling through to another engine must never be an invisible decision."""
-    monkeypatch.setattr(search, "_run_engine",
-                        lambda name, q, limit: ([], "served a full page with no parsable results"))
+    monkeypatch.setattr(search, "_run_engine", lambda name, q, limit, *a, **k:
+                        ([], "served a full page with no parsable results", {}))
     monkeypatch.delenv("NETLENS_SEARXNG_URL", raising=False)
     monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)
     out = search.search_detailed("q")
@@ -121,10 +121,10 @@ def test_every_engine_attempt_is_recorded(monkeypatch):
 
 
 def test_successful_search_reports_which_engine_answered(monkeypatch):
-    def fake(name, query, limit):
+    def fake(name, query, limit, *a, **k):
         if name == "duckduckgo":
-            return [], "HTTP 202"
-        return [{"title": "t", "url": "u", "snippet": ""}], "ok"
+            return [], "HTTP 202", {}
+        return [{"title": "t", "url": "u", "snippet": ""}], "ok", {}
 
     monkeypatch.setattr(search, "_run_engine", fake)
     monkeypatch.delenv("NETLENS_SEARXNG_URL", raising=False)
@@ -139,18 +139,49 @@ def test_non_200_is_not_parsed(monkeypatch):
     """A 202 is the server saying something other than 'here is your page'."""
     monkeypatch.setattr(search.fetcher, "fetch",
                         lambda url, **k: {"status": 202, "html": "x" * 50_000})
-    assert search._run_engine("duckduckgo", "q", 8) == ([], "HTTP 202")
+    assert search._run_engine("duckduckgo", "q", 8) == ([], "HTTP 202", {})
+
+
+def test_scraped_engines_report_unsupported_arguments(monkeypatch):
+    """Accepting page/time_range and ignoring them would be a silent lie."""
+    results, outcome, _ = search._run_engine("duckduckgo", "q", 8, page=2)
+    assert results == [] and "does not support page" in outcome
+    _, outcome, _ = search._run_engine("bing", "q", 8, time_range="week")
+    assert "time_range" in outcome
+
+
+def test_searxng_passes_filters_and_surfaces_extras(monkeypatch):
+    monkeypatch.setenv("NETLENS_SEARXNG_URL", "https://searx.example.org")
+    seen = {}
+    payload = {
+        "results": [{"title": "T", "url": "https://e.com", "content": "snip"}],
+        "answers": [{"answer": "42", "url": "https://e.com/a"}],
+        "infoboxes": [{"infobox": "Box", "content": "about", "id": "https://e.com/i"}],
+        "suggestions": ["other query"],
+    }
+
+    def fake_fetch(url, **k):
+        seen["url"] = url
+        return {"status": 200, "html": json.dumps(payload)}
+
+    monkeypatch.setattr(search.fetcher, "fetch", fake_fetch)
+    results, extras = search._searxng("q", 5, page=3, time_range="week", categories="it")
+    assert "pageno=3" in seen["url"] and "time_range=week" in seen["url"] and "categories=it" in seen["url"]
+    assert results[0]["snippet"] == "snip"
+    assert extras["answers"] == ["42"]
+    assert extras["infoboxes"][0]["title"] == "Box"
+    assert extras["suggestions"] == ["other query"]
 
 
 def test_engine_exception_falls_through_to_next(monkeypatch):
     """A transport error on one engine must not kill the whole chain."""
     calls = []
 
-    def fake_run(name, query, limit):
+    def fake_run(name, query, limit, *a, **k):
         calls.append(name)
         if name == "duckduckgo":
             raise RuntimeError("curl error (6): Could not resolve host")
-        return [{"title": "hit", "url": "u", "snippet": ""}], 5000
+        return [{"title": "hit", "url": "u", "snippet": ""}], "ok", {}
 
     monkeypatch.setattr(search, "_run_engine", fake_run)
     monkeypatch.delenv("NETLENS_SEARXNG_URL", raising=False)
@@ -161,7 +192,7 @@ def test_engine_exception_falls_through_to_next(monkeypatch):
 
 
 def test_all_engines_failing_returns_empty_not_raise(monkeypatch):
-    def boom(name, query, limit):
+    def boom(name, query, limit, *a, **k):
         raise RuntimeError("network down")
 
     monkeypatch.setattr(search, "_run_engine", boom)
@@ -172,7 +203,7 @@ def test_all_engines_failing_returns_empty_not_raise(monkeypatch):
 
 def test_engine_errors_are_recorded_not_swallowed(monkeypatch):
     """Resilience must not hide bugs: a raising engine is reported, not silent."""
-    def boom(name, query, limit):
+    def boom(name, query, limit, *a, **k):
         raise ValueError("contract mismatch")
 
     monkeypatch.setattr(search, "_run_engine", boom)
@@ -188,21 +219,22 @@ def test_searxng_parses_json(monkeypatch):
     monkeypatch.setenv("NETLENS_SEARXNG_URL", "https://searx.example.org")
     payload = {"results": [{"title": "SX", "url": "https://ex.com", "content": "sx snippet"}]}
     monkeypatch.setattr(search.fetcher, "fetch", lambda url, **k: {"status": 200, "html": json.dumps(payload)})
-    r = search._searxng("q", 8)
-    assert r == [{"title": "SX", "url": "https://ex.com", "snippet": "sx snippet"}]
+    results, extras = search._searxng("q", 8)
+    assert results == [{"title": "SX", "url": "https://ex.com", "snippet": "sx snippet"}]
+    assert extras == {}          # no answers/infoboxes in this payload
 
 
 def test_engine_error_status_yields_no_results(monkeypatch):
     monkeypatch.setattr(search.fetcher, "fetch", lambda url, **k: {"status": 503, "html": "nope"})
-    assert search._run_engine("duckduckgo", "q", 8) == ([], "HTTP 503")
+    assert search._run_engine("duckduckgo", "q", 8) == ([], "HTTP 503", {})
 
 
 def _capture_cap(monkeypatch):
     captured = {}
 
-    def fake(name, query, limit):
+    def fake(name, query, limit, *a, **k):
         captured["cap"] = limit
-        return [{"title": "t", "url": "u", "snippet": ""}], 5000
+        return [{"title": "t", "url": "u", "snippet": ""}], "ok", {}
 
     monkeypatch.setattr(search, "_run_engine", fake)
     monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)
