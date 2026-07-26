@@ -18,6 +18,9 @@ import os
 import re
 import shutil
 import subprocess
+import threading
+import time
+import urllib.parse
 import urllib.request
 
 # A desktop Chrome on Windows. A User-Agent cannot be made self-maintaining: it
@@ -126,8 +129,65 @@ def _via_urllib(url: str, timeout: int, max_bytes: int | None):
     return _decode(raw, content_type), status, content_type, truncated
 
 
+# A response larger than this is truncated. Nothing useful to a reader lives past
+# it, and without a ceiling a single huge or hostile response can exhaust memory.
+# Override with NETLENS_MAX_BYTES.
+def _default_max_bytes() -> int:
+    try:
+        return max(0, int(os.environ.get("NETLENS_MAX_BYTES", str(10 * 1024 * 1024))))
+    except ValueError:
+        return 10 * 1024 * 1024
+
+
+# Repeat reads of the same URL are common when an agent outlines a page and then
+# asks for a section. Entries expire so a cache never serves a stale page for
+# longer than NETLENS_CACHE_TTL seconds; set it to 0 to disable caching.
+_CACHE: dict[str, tuple[float, dict]] = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE_MAX_ENTRIES = 64
+
+
+def _cache_ttl() -> int:
+    try:
+        return max(0, int(os.environ.get("NETLENS_CACHE_TTL", "300")))
+    except ValueError:
+        return 300
+
+
+# Consecutive requests to one host are spaced out. This is our own politeness, not
+# a limit anyone imposed: hammering a host is how a reader gets itself blocked.
+_LAST_HIT: dict[str, float] = {}
+_HOST_LOCK = threading.Lock()
+
+
+def _host_delay() -> float:
+    try:
+        return max(0.0, float(os.environ.get("NETLENS_HOST_DELAY", "0.5")))
+    except ValueError:
+        return 0.5
+
+
+def _wait_turn(url: str) -> None:
+    delay = _host_delay()
+    if not delay:
+        return
+    host = urllib.parse.urlsplit(url).netloc.lower()
+    with _HOST_LOCK:
+        last = _LAST_HIT.get(host, 0.0)
+        wait = delay - (time.monotonic() - last)
+        _LAST_HIT[host] = time.monotonic() + max(0.0, wait)
+    if wait > 0:
+        time.sleep(wait)
+
+
+# Transient transport failures: curl's codes for connection reset, timeout, and
+# partial transfer. A retry costs a second; failing the read costs the answer.
+_RETRYABLE = ("curl error (7)", "curl error (18)", "curl error (28), ", "curl error (56)")
+
+
 def fetch(url: str, timeout: int = 30, max_bytes: int | None = None,
-          connect_timeout: int | None = None) -> dict:
+          connect_timeout: int | None = None, retries: int = 1,
+          use_cache: bool = True) -> dict:
     """Fetch a URL with browser-like headers.
 
     Returns {url, status, content_type, html, truncated}. `status` is the HTTP
@@ -137,16 +197,46 @@ def fetch(url: str, timeout: int = 30, max_bytes: int | None = None,
     """
     if not url.lower().startswith(("http://", "https://")):
         url = "https://" + url
-    result = _via_curl(url, timeout, max_bytes, connect_timeout)
-    if result is None:
-        # urllib has no separate connect timeout; the smaller bound applies to the
-        # whole request, which is the safe direction for an unreachable host.
-        result = _via_urllib(url, min(timeout, connect_timeout or timeout), max_bytes)
+    if max_bytes is None:
+        max_bytes = _default_max_bytes() or None
+
+    ttl = _cache_ttl()
+    if use_cache and ttl:
+        with _CACHE_LOCK:
+            hit = _CACHE.get(url)
+            if hit and time.monotonic() - hit[0] < ttl:
+                return dict(hit[1])
+
+    last_error: Exception | None = None
+    for attempt in range(retries + 1):
+        _wait_turn(url)
+        try:
+            result = _via_curl(url, timeout, max_bytes, connect_timeout)
+            if result is None:
+                # urllib has no separate connect timeout; the smaller bound applies
+                # to the whole request, safe direction for an unreachable host.
+                result = _via_urllib(url, min(timeout, connect_timeout or timeout), max_bytes)
+            break
+        except Exception as e:
+            last_error = e
+            if attempt >= retries or not any(code in str(e) for code in _RETRYABLE):
+                raise
+            time.sleep(0.5 * (attempt + 1))
+    else:  # pragma: no cover - loop always breaks or raises
+        raise last_error  # type: ignore[misc]
+
     html, status, content_type, truncated = result
-    return {
+    out = {
         "url": url,
         "status": status,
         "content_type": content_type,
         "html": html,
         "truncated": truncated,
     }
+    if use_cache and ttl and status == 200:
+        with _CACHE_LOCK:
+            if len(_CACHE) >= _CACHE_MAX_ENTRIES:
+                oldest = min(_CACHE, key=lambda k: _CACHE[k][0])
+                _CACHE.pop(oldest, None)
+            _CACHE[url] = (time.monotonic(), dict(out))
+    return out
