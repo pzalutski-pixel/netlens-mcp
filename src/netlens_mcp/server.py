@@ -120,6 +120,14 @@ TOOLS = [
                     "enum": ["article", "full", "raw"],
                     "description": "article=main content only (default), full=whole body, raw=unconverted HTML",
                 },
+                "links": {
+                    "type": "string",
+                    "enum": ["inline", "none"],
+                    "description": (
+                        "inline (default) keeps Markdown link targets; 'none' keeps link text but "
+                        "drops the URLs, which cuts a large share of the output on link-heavy pages"
+                    ),
+                },
                 "max_chars": {
                     "type": "integer",
                     "description": "Optional cap on returned characters (truncates with a note); omit for full content",
@@ -166,6 +174,8 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
             max_chars = arguments.get("max_chars")
             max_chars = int(max_chars) if max_chars else None
 
+            links = arguments.get("links", "inline")
+
             res = await loop.run_in_executor(None, lambda: fetcher.fetch(url))
             status = res.get("status")
             warn = "" if (status is None or status < 400) else f"_(warning: HTTP {status})_\n\n"
@@ -174,7 +184,11 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
                 body = f"<!-- {res['url']} (HTTP {status}) -->\n" + res["html"]
                 return tool_result(_cap(body, max_chars))
 
-            page = convert.page_to_markdown(res["html"], res["url"], mode=mode)
+            page = convert.page_to_markdown(res["html"], res["url"], mode=mode, links=links)
+            # Surface a near-empty extraction rather than returning it as a success:
+            # an agent cannot tell an empty result from a genuinely empty page.
+            if page["warning"]:
+                warn += f"_(note: {page['warning']})_\n\n"
             return tool_result(_cap(warn + page["markdown"], max_chars))
 
         # Unreachable: router validates the name first.

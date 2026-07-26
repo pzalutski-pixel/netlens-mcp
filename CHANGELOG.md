@@ -24,6 +24,22 @@ Initial release.
   dropped by measured link density. Non-rendering elements, explicitly hidden
   elements, and third-party ad-network slots (identified by vendor names) are
   removed outright.
+- **Visibility filtering.** Content an element hides from itself is excluded:
+  `display:none`, `visibility:hidden`/`collapse`, `content-visibility:hidden`,
+  `opacity:0`, `font-size:0`, clip and clip-path insets, collapsed boxes with
+  clipped overflow, off-screen positioning, `[hidden]` and `aria-hidden`. Judged
+  from inline declarations and geometry rather than class names, so the standard
+  screen-reader-only idiom is caught without guessing at CSS naming.
+  `hidden="until-found"` is kept — it marks findable content, not chrome.
+- **Reported extraction failure.** When a page carries real markup but almost no
+  readable text — the signature of a client-rendered shell — the result says so
+  instead of returning an empty string with a success status, which an agent
+  cannot distinguish from a genuinely empty page.
+- **`links` option on `web_fetch`.** `inline` (default) keeps Markdown link
+  targets; `none` keeps link text and drops the URLs, which removes a large share
+  of the output on link-heavy pages (42% on a large encyclopedia article). Links
+  pointing back into the page being read are always emitted as plain text, since
+  a table of contents is navigation the reader cannot use.
 - **`web_search`** — real result links (title, URL, snippet), not summaries, from
   a selectable engine registry: DuckDuckGo, Mojeek, Bing, and optional self-hosted
   SearXNG. Engines fall through on failure or empty results, so one engine being

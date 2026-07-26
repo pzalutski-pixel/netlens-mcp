@@ -63,13 +63,82 @@ _AD_MARKERS = (
 _AD_ATTRS = ("data-ad-client", "data-ad-slot", "data-ad-format")
 
 
+def _style_decls(style: str) -> dict:
+    """Parse an inline style attribute into a {property: value} map, spaces removed."""
+    out = {}
+    for decl in style.split(";"):
+        prop, sep, value = decl.partition(":")
+        if sep:
+            out[prop.strip().lower()] = value.replace(" ", "").strip().lower()
+    return out
+
+
+def _px(value: str | None) -> float | None:
+    """Numeric length in px, or None if it isn't a plain length."""
+    if not value:
+        return None
+    m = re.fullmatch(r"(-?\d*\.?\d+)(px|pt|em|rem|%|vh|vw)?", value)
+    return float(m.group(1)) if m else None
+
+
+# clip/clip-path values used by the standard screen-reader-only idiom. Matched as
+# geometry, not by class name: a rule named "sr-only" is a naming convention, but
+# clipping an element to nothing is an observable fact about it.
+_CLIP_HIDDEN = {"rect(0,0,0,0)", "rect(0px,0px,0px,0px)", "rect(1px,1px,1px,1px)", "inset(50%)", "inset(100%)"}
+
+
 def _is_hidden(attrs: dict) -> bool:
-    """Explicitly invisible in a browser. Deliberately narrow: inline styles and
-    ARIA/HTML hidden flags only — never class or id names."""
-    if attrs.get("aria-hidden") == "true" or "hidden" in attrs:
+    """Explicitly invisible in a browser, judged from this element's own attributes.
+
+    Deliberately narrow: ARIA/HTML flags and inline style declarations only, never
+    class or id names. Stylesheet-driven hiding needs a cascade and is out of scope
+    here — a page that hides content via an external stylesheet will still leak it.
+    """
+    if attrs.get("aria-hidden") == "true":
         return True
-    style = (attrs.get("style") or "").replace(" ", "").lower()
-    return "display:none" in style or "visibility:hidden" in style
+    if "hidden" in attrs:
+        # hidden="until-found" marks content the browser can reveal on find-in-page;
+        # it is real content, so keep it.
+        return (attrs.get("hidden") or "").strip().lower() != "until-found"
+
+    style = attrs.get("style")
+    if not style:
+        return False
+    d = _style_decls(style)
+
+    if d.get("display") == "none":
+        return True
+    if d.get("visibility") in ("hidden", "collapse"):
+        return True
+    if d.get("content-visibility") == "hidden":
+        return True
+
+    opacity = _px(d.get("opacity"))
+    if opacity is not None and opacity == 0:
+        return True
+
+    if _px(d.get("font-size")) == 0:
+        return True
+
+    if d.get("clip") in _CLIP_HIDDEN or d.get("clip-path") in _CLIP_HIDDEN:
+        return True
+
+    # Collapsed to nothing with the overflow clipped away.
+    if d.get("overflow") == "hidden":
+        w, h = _px(d.get("width")), _px(d.get("height"))
+        if (w is not None and w <= 1) or (h is not None and h <= 1):
+            return True
+
+    # Parked far off-screen (the pre-clip-path screen-reader idiom).
+    if d.get("position") in ("absolute", "fixed"):
+        for prop in ("left", "top", "right", "bottom"):
+            v = _px(d.get(prop))
+            if v is not None and v <= -9999:
+                return True
+    if (_px(d.get("text-indent")) or 0) <= -9999:
+        return True
+
+    return False
 
 
 def _is_ad(attrs: dict) -> bool:
@@ -252,8 +321,10 @@ def _is_link_rail(node: _Node, region_text: int = 0) -> bool:
 
 
 class _Writer:
-    def __init__(self, base_url: str = ""):
+    def __init__(self, base_url: str = "", page_url: str = "", links: str = "inline"):
         self.base_url = base_url
+        self.page_url = (page_url or "").split("#")[0]
+        self.links = links
         self.bufs: list[list[str]] = [[]]
         self.list_stack: list[list] = []
         self.in_pre = False
@@ -276,6 +347,17 @@ class _Writer:
         if href.startswith("/") and self.base_url:
             return self.base_url.rstrip("/") + href
         return href
+
+    def _link(self, text: str, href: str) -> str:
+        """Render a link. URL characters are a large share of output on link-heavy
+        pages, and a link pointing back into the page being read is never useful to
+        the reader, so those are always emitted as plain text."""
+        if not href or href.startswith("#") or self.links == "none":
+            return text
+        target = self._resolve(href)
+        if self.page_url and target.split("#")[0] == self.page_url:
+            return text          # self-referential anchor (table of contents, backlink)
+        return f"[{text}]({target})"
 
     def walk(self, node: _Node):
         if node.tag is None:
@@ -303,10 +385,7 @@ class _Writer:
             text = self._capture(node).strip()
             if not text:
                 return
-            if href and not href.startswith("#"):
-                self.emit(f"[{text}]({self._resolve(href)})")
-            else:
-                self.emit(text)
+            self.emit(self._link(text, href))
             return
         if tag == "table":
             self.emit(_render_table(self._table_rows(node)))
@@ -468,8 +547,8 @@ def _parse(html: str) -> _Node:
     return builder.root
 
 
-def _write(node: _Node, base_url: str) -> str:
-    writer = _Writer(base_url)
+def _write(node: _Node, base_url: str, page_url: str = "", links: str = "inline") -> str:
+    writer = _Writer(base_url, page_url, links)
     writer.root = node
     text, links = _stats(node)
     writer.root_text = text
@@ -486,13 +565,17 @@ def html_to_markdown(html: str, base_url: str = "") -> str:
     return _write(_parse(html), base_url)
 
 
-def page_to_markdown(html: str, url: str = "", mode: str = "article") -> dict:
+def page_to_markdown(html: str, url: str = "", mode: str = "article", links: str = "inline") -> dict:
     """Convert a full HTML page to Markdown.
 
     mode="article" selects the highest-scoring content subtree; mode="full" keeps
-    the whole body. Returns {title, url, markdown, text_chars, page_text_chars,
-    selected} — the char counts let callers detect a bad extraction rather than
-    trusting it blindly.
+    the whole body. links="none" drops URL targets, keeping only link text.
+
+    Returns {title, url, markdown, text_chars, page_text_chars, selected, warning}.
+    `warning` is set when the page carries almost no readable text despite a large
+    HTML payload — the signature of a client-rendered shell whose content is only
+    assembled by JavaScript. Reporting that beats returning an empty string with a
+    success status, which an agent cannot distinguish from a genuinely empty page.
     """
     title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
     title = unescape(re.sub(r"\s+", " ", title_match.group(1)).strip()) if title_match else ""
@@ -514,10 +597,11 @@ def page_to_markdown(html: str, url: str = "", mode: str = "article") -> dict:
             if page_text == 0 or _stats(candidate)[0] / page_text >= _MIN_RECALL:
                 region, selected = candidate, True
 
-    body_md = _write(region, base_url)
+    body_md = _write(region, base_url, url, links)
     header = f"# {title}\n\n" if title else ""
     if url:
         header += f"_Source: {url}_\n\n"
+
     return {
         "title": title,
         "url": url,
@@ -525,4 +609,25 @@ def page_to_markdown(html: str, url: str = "", mode: str = "article") -> dict:
         "text_chars": _stats(region)[0],
         "page_text_chars": page_text,
         "selected": selected,
+        "warning": _shell_warning(page_text, len(html)),
     }
+
+
+# A page carrying real markup but almost no readable text is a client-rendered
+# shell: the content is assembled by JavaScript that this reader does not execute.
+# The HTML floor is deliberately low — an app shell can be a few KB (excalidraw.com
+# ships 6.8KB containing ~10 characters of text) — but high enough that a genuinely
+# small page like example.com, which is mostly text, is not flagged.
+_SHELL_MIN_HTML = 2_000
+_SHELL_MAX_TEXT = 500
+
+
+def _shell_warning(page_text: int, raw_chars: int) -> str | None:
+    if page_text < _SHELL_MAX_TEXT and raw_chars > _SHELL_MIN_HTML:
+        return (
+            f"Only {page_text} characters of readable text were found in "
+            f"{raw_chars:,} characters of HTML. This page appears to be rendered "
+            f"client-side by JavaScript, which this reader does not execute, so its "
+            f"content is not present in the response the server sent."
+        )
+    return None

@@ -149,6 +149,113 @@ def test_form_wrapped_content_preserved():
     assert "actual comment text" in out
 
 
+HIDDEN_MECHANISMS = [
+    ("inline display:none",   '<div style="display: none">LEAK</div>'),
+    ("inline visibility",     '<div style="visibility:hidden">LEAK</div>'),
+    ("hidden attribute",      '<div hidden>LEAK</div>'),
+    ("aria-hidden",           '<div aria-hidden="true">LEAK</div>'),
+    ("opacity zero",          '<div style="opacity: 0">LEAK</div>'),
+    ("clip rect",             '<div style="clip: rect(0, 0, 0, 0); position:absolute">LEAK</div>'),
+    ("clip-path inset",       '<div style="clip-path: inset(50%)">LEAK</div>'),
+    ("zero size + overflow",  '<div style="width:1px;height:1px;overflow:hidden">LEAK</div>'),
+    ("offscreen left",        '<div style="position:absolute;left:-9999px">LEAK</div>'),
+    ("text-indent offscreen", '<div style="text-indent:-9999px">LEAK</div>'),
+    ("font-size zero",        '<div style="font-size:0">LEAK</div>'),
+    ("content-visibility",    '<div style="content-visibility:hidden">LEAK</div>'),
+]
+
+
+def test_no_hidden_content_leaks():
+    """Blocking test: every inline hiding mechanism must be filtered out.
+
+    Stylesheet-driven hiding is deliberately out of scope (it needs a cascade),
+    but anything an element declares about itself must be honoured.
+    """
+    body = "".join(html for _, html in HIDDEN_MECHANISMS)
+    page = f"<html><body><main><p>{'Real content. ' * 20}</p>{body}</main></body></html>"
+    for mode in ("article", "full"):
+        out = convert.page_to_markdown(page, mode=mode)["markdown"]
+        assert "Real content." in out, f"lost real content in {mode} mode"
+        assert "LEAK" not in out, f"hidden content leaked in {mode} mode: {out[:200]}"
+
+
+def test_each_hidden_mechanism_individually():
+    for name, snippet in HIDDEN_MECHANISMS:
+        page = f"<html><body><main><p>{'Kept. ' * 40}</p>{snippet}</main></body></html>"
+        out = convert.page_to_markdown(page, mode="article")["markdown"]
+        assert "LEAK" not in out, f"leaked via: {name}"
+
+
+def test_hidden_until_found_is_kept():
+    """hidden="until-found" is findable content, not hidden chrome."""
+    page = f'<html><body><main><p>{"Body. " * 40}</p>' \
+           '<div hidden="until-found">findable text</div></main></body></html>'
+    out = convert.page_to_markdown(page, mode="article")["markdown"]
+    assert "findable text" in out
+
+
+def test_visible_geometry_is_not_mistaken_for_hidden():
+    """Guard against over-filtering: normal inline styles must survive."""
+    page = f"""<html><body><main>
+      <p>{'Body. ' * 40}</p>
+      <div style="opacity: 0.95">visible a</div>
+      <div style="width:100px;height:50px;overflow:hidden">visible b</div>
+      <div style="position:absolute;left:20px">visible c</div>
+      <div style="font-size:14px">visible d</div>
+    </main></body></html>"""
+    out = convert.page_to_markdown(page, mode="article")["markdown"]
+    for expected in ("visible a", "visible b", "visible c", "visible d"):
+        assert expected in out, f"over-filtered: {expected}"
+
+
+def test_links_none_drops_urls_keeps_text():
+    page = f"""<html><body><main><p>{'Body. ' * 40}
+      <a href="https://other.example/x">anchor text</a></p></main></body></html>"""
+    inline = convert.page_to_markdown(page, "https://example.com/a", mode="article")["markdown"]
+    none = convert.page_to_markdown(page, "https://example.com/a", mode="article", links="none")["markdown"]
+    assert "[anchor text](https://other.example/x)" in inline
+    assert "anchor text" in none
+    assert "https://other.example/x" not in none
+    assert len(none) < len(inline)
+
+
+def test_self_page_anchors_emit_plain_text():
+    """A link back into the page being read is navigation, never useful content."""
+    page = f"""<html><body><main><p>{'Body. ' * 40}</p>
+      <a href="https://example.com/article#section-2">Jump to section 2</a>
+      <a href="https://elsewhere.example/page">External link</a>
+    </main></body></html>"""
+    out = convert.page_to_markdown(page, "https://example.com/article", mode="article")["markdown"]
+    assert "Jump to section 2" in out
+    assert "example.com/article#section-2" not in out          # self-link stripped
+    assert "[External link](https://elsewhere.example/page)" in out  # external kept
+
+
+def test_client_rendered_shell_is_reported():
+    shell = "<html><body>" + ('<div class="w"></div>' * 3000) + '<div id="root"></div></body></html>'
+    res = convert.page_to_markdown(shell, "https://example.com", mode="article")
+    assert res["warning"], "an empty shell must not be returned as a silent success"
+    assert "client-side" in res["warning"]
+
+
+def test_normal_page_has_no_warning():
+    page = f"<html><body><main><p>{'Real prose here. ' * 200}</p></main></body></html>"
+    assert convert.page_to_markdown(page, "https://example.com", mode="article")["warning"] is None
+
+
+def test_tables_are_valid_gfm():
+    """Every emitted table must carry a separator row, or it is not a table."""
+    html = """<table><tr><th>A</th><th>B</th></tr>
+              <tr><td>1</td><td rowspan="2">2</td></tr>
+              <tr><td>3</td></tr></table>"""
+    md = convert.html_to_markdown(html)
+    lines = [ln for ln in md.splitlines() if ln.startswith("|")]
+    assert len(lines) >= 3
+    assert set(lines[1].replace(" ", "").strip("|").split("|")) == {"---"}
+    widths = {ln.count("|") for ln in lines}
+    assert len(widths) == 1, f"ragged table columns: {lines}"
+
+
 def test_scripts_and_styles_dropped():
     html = "<html><body><main><script>evil()</script><style>.x{}</style><p>keep me</p></main></body></html>"
     out = convert.page_to_markdown(html, mode="article")["markdown"]

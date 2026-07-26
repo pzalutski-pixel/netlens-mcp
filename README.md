@@ -83,7 +83,18 @@ Fetch any page and return its full content as clean Markdown.
 |---|---|---|
 | `url` | string (required) | URL to fetch (scheme optional; `https` assumed) |
 | `mode` | string | `article` (main content only, default), `full` (whole body), `raw` (unconverted HTML) |
+| `links` | string | `inline` (default) keeps link targets; `none` keeps link text but drops URLs |
 | `max_chars` | integer | Optional cap on returned characters (truncates with a note) |
+
+On link-heavy pages the URLs themselves are a large share of the output — around 40%
+of a big encyclopedia article — so `links="none"` roughly halves it when you only need
+the prose. Links pointing back into the same page are always rendered as plain text.
+
+If a page turns out to be a client-rendered shell, `web_fetch` says so rather than
+returning an empty result as a success:
+
+> _(note: Only 10 characters of readable text were found in 6,856 characters of HTML.
+> This page appears to be rendered client-side by JavaScript…)_
 
 **Workflow:** `web_search` to find pages, then `web_fetch` to read them.
 
