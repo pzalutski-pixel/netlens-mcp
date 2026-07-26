@@ -7,13 +7,59 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
-- `NETLENS_SEARXNG_TIMEOUT` (default 8s) and a separate connect timeout for the
-  SearXNG backend. It is tried first in `auto` mode, so an unreachable instance
-  would otherwise stall every search: a black-holed address previously burned the
-  full 30s request timeout before another engine was tried, and now fails in
-  roughly three seconds with the skip reported.
+- **Read part of a long page.** `mode="outline"` returns a page's heading
+  structure with each section's size, and `section` returns one heading's content
+  plus anything nested under it. A large encyclopedia article is 153,000
+  characters in full, 1,000 as an outline, and 7,400 for the section wanted.
+- **Search filtering and pagination**: `page`, `time_range` and `categories`.
+  These are SearXNG capabilities; a scraped engine that cannot honour them says so
+  rather than accepting the argument and ignoring it.
+- **Direct answers surfaced.** SearXNG's `answers`, `infoboxes` and `suggestions`
+  were parsed and discarded, though an answer often resolves a question without
+  reading anything further.
+- Response caching (`NETLENS_CACHE_TTL`, default 300s), which matters now that a
+  caller can outline a page and then ask for one section of it. Only successful
+  responses are cached — caching a rate-limit page as the document would be worse
+  than not caching.
+- Per-host request spacing (`NETLENS_HOST_DELAY`, default 0.5s). Nobody imposed
+  this; hammering a host is how a reader gets itself blocked.
+- Retry of transient transport failures. Failures that cannot change on a retry,
+  such as a name that does not resolve, are not retried.
+- `notifications/cancelled` is honoured: the work stops and, as the specification
+  requires, no response is sent. Cancellations that race a completed request, or
+  name an unknown id, are ignored rather than treated as errors.
+- Progress notifications for tool calls, sent only when the client opts in with a
+  `progressToken`.
+- `NETLENS_SEARXNG_TIMEOUT` (default 8s) and a separate connect timeout. SearXNG
+  is tried first in `auto` mode, so an unreachable instance would otherwise stall
+  every search: a black-holed address burned the full 30s request timeout before
+  another engine was tried, and now fails in about three seconds with the skip
+  reported.
+- `NETLENS_REQUEST_TIMEOUT` (default 120s) bounds a single tool call, so a server
+  that accepts a connection and never answers cannot hold a request indefinitely.
+
+### Fixed
+- **Tables used for page layout produced unreadable output.** A table nested
+  inside another had its cell contents rendered as Markdown and then escaped,
+  giving rows of escaped pipes wrapping more escaped pipes. A table is treated as
+  data only when its structure says so: nothing nested inside it, at least two
+  rows, at least two columns. Everything else renders inline.
+- **Response size was unbounded.** The cap existed as an argument and was never
+  passed, so one large or hostile payload was downloaded and parsed in full. Reads
+  are now capped (`NETLENS_MAX_BYTES`, default 10MB) and report truncation.
+- A timed-out request reported `Internal error:` with no message on Python 3.10,
+  because `asyncio.wait_for` raises `asyncio.TimeoutError`, which is a different
+  class from the builtin before 3.11.
+
+### Changed
 - `fetcher.fetch` accepts `connect_timeout`, bounding how long an unreachable host
   may stall independently of the overall request timeout.
+- CI runs the server end to end over stdio on every platform, not just the unit
+  suite. Every defect that reached a release so far was invisible to unit tests
+  and obvious the moment the tool was run.
+- The GitHub release no longer depends on the MCP registry publish, which once
+  left a release uncreated after a transient registry outage; the registry step
+  retries with backoff instead.
 
 ## [0.2.2] - 2026-07-26
 

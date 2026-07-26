@@ -70,6 +70,26 @@ Search the web and return real result links (title, URL, snippet), parsed locall
 | `query` | string (required) | The search query |
 | `limit` | integer | Optional cap; default returns the full first page (~10) |
 | `engine` | string | `auto` (default), `duckduckgo`, `bing`, `mojeek`, `searxng` |
+| `page` | integer | Result page, 1-based. SearXNG only |
+| `time_range` | string | `day`, `week`, `month`, `year`. SearXNG only |
+| `categories` | string | e.g. `it`, `science`, `news`. SearXNG only |
+
+The result reports which engine answered and what happened to any that were
+skipped, so falling through to a different backend is visible rather than silent:
+
+```json
+{
+  "query": "…",
+  "engine": "mojeek",
+  "results": [ … ],
+  "engines_skipped": [ { "engine": "duckduckgo", "outcome": "HTTP 202" } ]
+}
+```
+
+Outcomes are observations, not conclusions — `HTTP 202` is what the server sent;
+whether that is throttling, changed markup or genuinely no matches cannot be
+determined from the response. With SearXNG configured, direct `answers`,
+`infoboxes` and `suggestions` appear alongside the results.
 
 A search fetches a **single result page** (~10 results), returned in full by default so
 nothing at position 9/10 is dropped. There's no deep pagination — if the answer isn't in
@@ -82,9 +102,22 @@ Fetch any page and return its full content as clean Markdown.
 | Argument | Type | Description |
 |---|---|---|
 | `url` | string (required) | URL to fetch (scheme optional; `https` assumed) |
-| `mode` | string | `article` (main content only, default), `full` (whole body), `raw` (unconverted HTML) |
+| `mode` | string | `article` (main content only, default), `full` (whole body), `raw` (unconverted HTML), `outline` (heading structure) |
+| `section` | string | Return only this heading's content, plus anything nested under it |
 | `links` | string | `inline` (default) keeps link targets; `none` keeps link text but drops URLs |
 | `max_chars` | integer | Optional cap on returned characters (truncates with a note) |
+
+### Reading part of a long page
+
+A large article can be tens of thousands of characters when you want one part of
+it. `mode="outline"` returns its shape, and `section` returns just that piece —
+on a large encyclopedia article that is 153,000 characters full, 1,000 as an
+outline, and 7,400 for the section actually wanted.
+
+```
+web_fetch(url=…, mode="outline")      → headings with each section's size
+web_fetch(url=…, section="Gameplay")  → that section and its subsections
+```
 
 On link-heavy pages the URLs themselves are a large share of the output — around 40%
 of a big encyclopedia article — so `links="none"` roughly halves it when you only need
@@ -122,6 +155,10 @@ Pick per call with the `engine` argument, or set a default with
 | `NETLENS_SEARXNG_URL` | — | SearXNG base URL, e.g. `http://192.168.1.10:8888` |
 | `NETLENS_SEARXNG_TIMEOUT` | `8` | Seconds before an unreachable SearXNG is skipped |
 | `NETLENS_USER_AGENT` | Chrome UA | Override the request User-Agent |
+| `NETLENS_MAX_BYTES` | `10485760` | Cap on a single response; larger ones are truncated |
+| `NETLENS_CACHE_TTL` | `300` | Seconds to reuse a fetched page; `0` disables caching |
+| `NETLENS_HOST_DELAY` | `0.5` | Minimum seconds between requests to the same host |
+| `NETLENS_REQUEST_TIMEOUT` | `120` | Ceiling on a single tool call |
 
 ### Self-hosted SearXNG
 
