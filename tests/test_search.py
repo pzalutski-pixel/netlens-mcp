@@ -115,14 +115,14 @@ def test_full_page_yielding_nothing_is_flagged_as_parser_breakage(monkeypatch):
     monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)
     out = search.search_detailed("q")
     assert out["results"] == []
-    assert out["parser_suspect"] == list(search.DEFAULT_ORDER)
+    assert out["unparsed"] == list(search.DEFAULT_ORDER)
 
 
 def test_empty_page_is_not_flagged_as_parser_breakage(monkeypatch):
     monkeypatch.setattr(search, "_run_engine", lambda name, q, limit: ([], 0))
     monkeypatch.delenv("NETLENS_SEARXNG_URL", raising=False)
     monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)
-    assert search.search_detailed("q")["parser_suspect"] == []
+    assert search.search_detailed("q")["unparsed"] == []
 
 
 def test_engine_exception_falls_through_to_next(monkeypatch):
@@ -153,6 +153,20 @@ def test_all_engines_failing_returns_empty_not_raise(monkeypatch):
     assert search.search("q") == []
 
 
+def test_engine_errors_are_recorded_not_swallowed(monkeypatch):
+    """Resilience must not hide bugs: a raising engine is reported, not silent."""
+    def boom(name, query, limit):
+        raise ValueError("contract mismatch")
+
+    monkeypatch.setattr(search, "_run_engine", boom)
+    monkeypatch.delenv("NETLENS_SEARXNG_URL", raising=False)
+    monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)
+    out = search.search_detailed("q")
+    assert out["results"] == []
+    assert len(out["errored"]) == len(search.DEFAULT_ORDER)
+    assert all("ValueError" in e for e in out["errored"])
+
+
 def test_searxng_parses_json(monkeypatch):
     monkeypatch.setenv("NETLENS_SEARXNG_URL", "https://searx.example.org")
     payload = {"results": [{"title": "SX", "url": "https://ex.com", "content": "sx snippet"}]}
@@ -171,7 +185,7 @@ def _capture_cap(monkeypatch):
 
     def fake(name, query, limit):
         captured["cap"] = limit
-        return [{"title": "t", "url": "u", "snippet": ""}]
+        return [{"title": "t", "url": "u", "snippet": ""}], 5000
 
     monkeypatch.setattr(search, "_run_engine", fake)
     monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)

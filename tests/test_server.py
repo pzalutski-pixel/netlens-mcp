@@ -109,7 +109,7 @@ async def test_pdf_returns_explanation_not_binary(monkeypatch):
 async def test_broken_search_parser_is_reported(monkeypatch):
     """A full results page that parses to nothing means the scraper broke."""
     monkeypatch.setattr(server.search, "search_detailed",
-                        lambda q, limit, engine: {"results": [], "parser_suspect": ["bing"]})
+                        lambda q, limit, engine: {"results": [], "unparsed": ["bing"], "errored": []})
     r = await server.handle_request({"jsonrpc": "2.0", "id": 21, "method": "tools/call",
                                      "params": {"name": "web_search", "arguments": {"query": "x"}}})
     text = r["result"]["content"][0]["text"]
@@ -138,7 +138,7 @@ async def test_web_search_passes_engine_through(monkeypatch):
 
     def fake_search(query, limit, engine):
         captured.update(query=query, limit=limit, engine=engine)
-        return {"results": [{"title": "t", "url": "u", "snippet": "s"}], "parser_suspect": []}
+        return {"results": [{"title": "t", "url": "u", "snippet": "s"}], "unparsed": [], "errored": []}
 
     monkeypatch.setattr(server.search, "search_detailed", fake_search)
     r = await server.handle_request({"jsonrpc": "2.0", "id": 9, "method": "tools/call",

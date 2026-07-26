@@ -171,7 +171,11 @@ def _run_engine(name: str, query: str, limit: int) -> tuple[list[dict], int]:
         return _searxng(query, limit), 0
     build, parse = ENGINES[name]
     res = fetcher.fetch(build(query))
-    if res.get("status") and res["status"] >= 400:
+    status = res.get("status")
+    # Only 200 delivers the resource. A GET answered with another 2xx — 202 in
+    # particular — is not the results page, it is the server saying something else
+    # (soft rate-limiting is commonly served this way), and parsing it is pointless.
+    if status is not None and status != 200:
         return [], 0
     html = res.get("html") or ""
     return parse(html, limit), len(html)
@@ -197,28 +201,31 @@ def _resolve_order(engine: str | None) -> tuple[str, ...]:
 def search_detailed(query: str, limit: int | None = None, engine: str | None = None) -> dict:
     """Search and report how the attempt went, not just the results.
 
-    Returns {results, parser_suspect}. `parser_suspect` lists engines that served a
-    substantial page yet yielded nothing — the signature of markup having changed
-    under a scraper, which is otherwise indistinguishable from "no matches" and
-    would degrade silently. These parsers scrape HTML nobody controls, so they will
-    break eventually; the goal is that the breakage is visible when it happens.
+    Returns {results, unparsed}. `unparsed` lists engines that answered 200 with a
+    substantial page yet yielded nothing. That is worth surfacing because it is
+    indistinguishable from "no matches" in the results alone, but the cause is not
+    knowable from here — the markup may have changed under the scraper, or the
+    engine may be blocking this client. Report the observation, not a diagnosis.
     """
     cap = min(limit, SAFETY_MAX_RESULTS) if (limit and limit > 0) else SAFETY_MAX_RESULTS
-    parser_suspect: list[str] = []
+    unparsed: list[str] = []
+    errored: list[str] = []
 
     for name in _resolve_order(engine):
         try:
             results, page_chars = _run_engine(name, query, cap)
-        except Exception:
-            # A transport failure on one engine (DNS, TLS, timeout, curl error)
-            # must not abandon the chain — that is the whole point of having one.
+        except Exception as e:
+            # A failure on one engine must not abandon the chain — that is the whole
+            # point of having one. But swallowing it entirely would hide a genuine
+            # bug behind an innocent-looking "no results", so it is recorded.
+            errored.append(f"{name} ({type(e).__name__})")
             continue
         if results:
-            return {"results": results, "parser_suspect": parser_suspect}
+            return {"results": results, "unparsed": unparsed, "errored": errored}
         if page_chars > _SUBSTANTIAL_PAGE:
-            parser_suspect.append(name)
+            unparsed.append(name)
 
-    return {"results": [], "parser_suspect": parser_suspect}
+    return {"results": [], "unparsed": unparsed, "errored": errored}
 
 
 # A results page this large that yields nothing was served fine and parsed badly.

@@ -140,6 +140,7 @@ TOOLS = [
 ]
 
 KNOWN_TOOLS = {t["name"] for t in TOOLS}
+REQUIRED_ARGS = {t["name"]: t["inputSchema"].get("required", []) for t in TOOLS}
 
 
 # ---------------------------------------------------------------------------
@@ -202,16 +203,18 @@ async def handle_tool_call(name: str, arguments: dict) -> dict:
                 None, lambda: search.search_detailed(query, limit, engine))
             if not found["results"]:
                 msg = f"No results for: {query}"
-                if found["parser_suspect"]:
-                    # Distinguish "nothing matched" from "we could not read the
-                    # results page" — otherwise a broken scraper looks like a quiet
-                    # answer forever.
+                if found["unparsed"]:
+                    # "Nothing matched" and "we could not read the results page"
+                    # look identical in the results alone, so say which happened —
+                    # without claiming to know why, since from here we cannot.
                     msg += (
-                        f"\n\nNote: {', '.join(found['parser_suspect'])} returned a full page "
-                        f"that produced no parsable results, which usually means the engine "
-                        f"changed its markup and netlens needs updating — not that the query "
-                        f"has no matches."
+                        f"\n\nNote: {', '.join(found['unparsed'])} served a full page that "
+                        f"produced no parsable results, so this may not mean the query has no "
+                        f"matches. The engine may have changed its markup, or may be limiting "
+                        f"this client. Try another engine with the 'engine' argument."
                     )
+                if found["errored"]:
+                    msg += f"\n\nNote: these engines failed outright: {', '.join(found['errored'])}."
                 return tool_result(msg)
             return tool_result(json.dumps(found["results"], indent=2))
 
@@ -291,7 +294,16 @@ async def handle_request(msg: dict) -> dict | None:
         name = params.get("name", "")
         if name not in KNOWN_TOOLS:
             return jsonrpc_error(req_id, -32602, f"Unknown tool: {name}")
-        result = await handle_tool_call(name, params.get("arguments") or {})
+        arguments = params.get("arguments") or {}
+        # Missing required arguments are invalid params, not a tool failure. Without
+        # this the handler raises a bare KeyError and the caller receives {"error":
+        # "'url'"}, which says nothing about what went wrong.
+        missing = [a for a in REQUIRED_ARGS[name] if not arguments.get(a)]
+        if missing:
+            return jsonrpc_error(
+                req_id, -32602,
+                f"{name} requires {' and '.join(repr(a) for a in missing)}")
+        result = await handle_tool_call(name, arguments)
         return jsonrpc_response(req_id, result)
 
     return jsonrpc_error(req_id, -32601, f"Method not found: {method}")
