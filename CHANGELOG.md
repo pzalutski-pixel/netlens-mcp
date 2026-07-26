@@ -4,6 +4,29 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-07-26
+
+### Changed
+- **`web_search` reports which engine answered.** The result is now an object —
+  `query`, `engine`, `results`, and `engines_skipped` when any were — rather than
+  a bare array. Falling through to another engine was previously invisible, so a
+  throttled or broken default backend could go unnoticed indefinitely while the
+  chain quietly absorbed it. Outcomes are recorded as observations (`HTTP 202`,
+  `served a full page with no parsable results`) rather than conclusions, because
+  whether that is throttling, a markup change or a genuine absence of matches
+  cannot be determined from the response.
+
+### Fixed
+- A search engine answering with a status other than 200 was parsed as though it
+  were a results page. Only 200 delivers the resource; throttling in particular is
+  commonly served as a 202 carrying a full-looking page.
+- Engine exceptions were caught and the chain continued silently, which is right
+  for resilience but hid genuine faults behind an innocent "no results". Failures
+  are now recorded and surfaced.
+- A `tools/call` missing a required argument raised a bare `KeyError`, so callers
+  received `{"error": "'url'"}`. Missing arguments are invalid params and now
+  return `-32602` naming the argument.
+
 ## [0.2.1] - 2026-07-26
 
 ### Fixed
