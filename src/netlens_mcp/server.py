@@ -437,7 +437,10 @@ async def _dispatch(msg: dict, write_lock: asyncio.Lock) -> None:
         # Cancelled by the client. The spec forbids answering a cancelled request,
         # so nothing is written; re-raise so the task ends as cancelled.
         raise
-    except TimeoutError:
+    except asyncio.TimeoutError:
+        # asyncio.TimeoutError, not the builtin: before Python 3.11 they are
+        # different classes and wait_for raises the asyncio one, so catching the
+        # builtin silently misses the timeout on the minimum supported version.
         response = jsonrpc_error(
             req_id, -32603,
             f"Timed out after {_request_timeout()}s. Raise NETLENS_REQUEST_TIMEOUT "
