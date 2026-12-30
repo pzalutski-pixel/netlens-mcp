@@ -89,9 +89,11 @@ skipped, so falling through to a different backend is visible rather than silent
 Outcomes are observations, not conclusions. `HTTP 202`, or
 `HTTP 200, 5,396 characters titled "Captcha", no parsable results`, is what the
 server sent; whether that is throttling, changed markup or genuinely no matches
-cannot be determined from the response. SearXNG names the upstream engines it could
-not reach, and those are passed on. With SearXNG configured, direct `answers`,
-`infoboxes` and `suggestions` appear alongside the results.
+cannot be determined from the response. An engine that could not be asked is listed with
+the reason, such as a timeout. SearXNG names the upstream engines it could not reach,
+and those are passed on. With SearXNG configured, direct `answers`, `infoboxes` and
+`suggestions` appear alongside the results; an answer or infobox without any results
+counts as a reply.
 
 A search fetches a **single result page** (~10 results), returned in full by default so
 nothing at position 9/10 is dropped. There's no deep pagination — if the answer isn't in
@@ -100,12 +102,13 @@ the first page, refine the query.
 ### `web_fetch`
 
 Fetch any public page and return its full content as clean Markdown. Plain text,
-Markdown, JSON and similar files are returned exactly as they are.
+Markdown, JSON, XML (feeds and sitemaps included) and similar files are returned
+exactly as they are.
 
 | Argument | Type | Description |
 |---|---|---|
 | `url` | string (required) | URL to fetch (scheme optional; `https` assumed) |
-| `mode` | string | `article` (main content only, default), `full` (whole body), `raw` (unconverted HTML), `outline` (heading structure) |
+| `mode` | string | `article` (main content only, default), `full` (whole body, every block of links included), `raw` (unconverted HTML), `outline` (heading structure) |
 | `section` | string | Return only this heading's content, plus anything nested under it. An exact heading wins over one that merely contains the text |
 | `links` | string | `inline` (default) keeps link targets; `none` keeps link text but drops URLs |
 | `max_chars` | integer | Optional cap on returned characters (truncates with a note) |
@@ -126,13 +129,20 @@ On link-heavy pages the URLs themselves are a large share of the output — arou
 of a big encyclopedia article — so `links="none"` roughly halves it when you only need
 the prose. Links pointing back into the same page are always rendered as plain text.
 
-If a page turns out to be a client-rendered shell, `web_fetch` says so rather than
+If a page has no text, or next to none for its size, `web_fetch` says so rather than
 returning an empty result as a success:
 
 > _(note: Only 10 characters of readable text were found in 6,856 characters of HTML,
 > so the content you asked for is probably not in the response the server sent…)_
 
-It also says so when a page was cut at the size limit (`NETLENS_MAX_BYTES`).
+It also says so when:
+
+- the server answered with any status other than 200;
+- a page was cut at the size limit (`NETLENS_MAX_BYTES`);
+- a `<meta http-equiv="refresh">` sends browsers on to another address, which is named
+  but not followed;
+- `article` mode left out a sizeable amount of text in other articles or in blocks of
+  links, which `mode="full"` returns.
 
 **Workflow:** `web_search` to find pages, then `web_fetch` to read them.
 
@@ -229,24 +239,35 @@ than stalling every search, and the skip is reported in the result.
 - **Checked destinations.** Each URL and each redirect is resolved once, checked, and
   connected to at the checked address.
 - **Local conversion.** HTML → Markdown happens in-process with a hand-rolled
-  `html.parser` converter — headings, lists, links (relative URLs resolved against
-  the final address or `<base href>`), code blocks with their whitespace intact, and
-  GFM tables with colspan/rowspan. End tags that HTML lets authors omit are implied,
+  `html.parser` converter — headings, lists, quotes, links (relative URLs resolved
+  against the final address or `<base href>`), code blocks with their whitespace intact,
+  and GFM tables with colspan/rowspan. End tags that HTML lets authors omit are implied,
   as in a browser.
-- **Content selection, not deletion.** NetLens picks the page's main content region
-  — the HTML5 landmark (`<main>` / `<article>` / `[role=main]`) when one exists,
-  otherwise the subtree holding the most prose relative to its link density — and
-  converts only that. Because it *selects* a winner rather than deleting anything
-  that matches a name pattern, extraction cannot silently return an empty page.
-  Nothing inspects CSS class or id names to decide what is content.
+- **Exponents and formulas stay readable.** `10<sup>6</sup>` becomes `10^6`, not `106`.
+  A MathML formula comes back as its TeX source when the page carries it, and otherwise
+  on one line, as in `x=(−b±√(b^2−4ac))/(2a)`.
+- **Content selection, not deletion.** In `article` mode NetLens picks the page's main
+  content region: the HTML5 landmark (`<main>` / `<article>` / `[role=main]`) when one
+  exists. Several articles that belong together, such as the posts of a thread, are
+  returned together. A page without a landmark is returned whole, except for its
+  page-level `<header>`, `<nav>`, `<aside>` and `<footer>`, which stay when they hold
+  most of the text; when it is mostly links, the part with the most prose is preferred.
+  Because it *selects* a winner rather than deleting anything that matches a name
+  pattern, extraction cannot silently return an empty page. Nothing inspects CSS class
+  or id names to decide what is content.
 - **Pruning by measurement.** Within that region, blocks that are overwhelmingly
   link anchors (navboxes, tag clouds, "more from this site" grids) are dropped
-  based on their link density. Non-rendering elements (`<script>`, `<style>`, …),
-  explicitly hidden elements, and third-party ad-network slots (identified by
-  vendor names like `adsbygoogle`, which cannot collide with real prose) are
-  removed outright.
-- **Response charset** is honored (from `Content-Type` or `<meta>`), so non-UTF-8
-  pages don't come back garbled.
+  based on their link density. `full` mode keeps them.
+- **Never returned.** Non-rendering elements (`<script>`, `<style>`, …), explicitly
+  hidden elements, and third-party ad-network slots (identified by vendor names like
+  `adsbygoogle`, which cannot collide with real prose) are removed in every mode but
+  `raw`.
+- **Response charset** is honored, from a byte order mark, `Content-Type`, `<meta>` or
+  the XML declaration, and labels mean what they mean to browsers, so non-UTF-8 pages
+  don't come back garbled.
+- **Nothing runs from the current folder.** MCP clients start servers in the project
+  folder. `curl` is taken only from absolute folders on `PATH`, and the npm launcher finds
+  Python the same way, so files lying in a project are not run in their place.
 
 ## Usage from the CLI
 
@@ -255,7 +276,7 @@ The server is also a plain script — handy for testing before a client loads it
 ```sh
 python -m netlens_mcp.server search "http caching best practices"
 python -m netlens_mcp.server fetch  https://example.com/article
-python -m netlens_mcp.server full   https://example.com   # whole body
+python -m netlens_mcp.server full   https://example.com   # whole body, all links
 python -m netlens_mcp.server raw    https://example.com   # unconverted HTML
 python -m netlens_mcp.server outline https://example.com  # headings and sizes
 ```

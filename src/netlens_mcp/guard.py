@@ -50,9 +50,13 @@ _HOSTNAME_RE = re.compile(r"[a-z0-9_]([a-z0-9_.-]*[a-z0-9_])?")
 class BlockedAddress(ValueError):
     """The URL points at an address the reader is not allowed to fetch."""
 
+    reason = f"led to an address that is not public and not listed in {ALLOW_ENV}"
+
 
 class UnresolvedHost(RuntimeError):
     """The host name has no address."""
+
+    reason = "the host name did not resolve"
 
 
 class Target(NamedTuple):

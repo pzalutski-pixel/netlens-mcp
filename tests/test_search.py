@@ -50,6 +50,19 @@ def test_parse_ddg_decodes_wrapped_urls_and_snippets():
     assert r[1]["url"] == "https://example.com/b"
 
 
+def test_a_ddg_result_without_a_snippet_does_not_take_the_next_one():
+    html = DDG_HTML.replace('<a class="result__snippet" href="#">Snippet one.</a>', "")
+    assert [x["snippet"] for x in search._parse_ddg(html, 8)] == ["", "Snippet two."]
+    assert [x["snippet"] for x in search._parse_ddg(html, 1)] == [""]
+
+
+def test_entities_in_result_urls_are_decoded():
+    url = "https://example.com/x?a=1&amp;b=2"
+    mojeek = search._parse_mojeek(MOJEEK_HTML.replace("https://example.com/a", url), 8)
+    ddg = search._parse_ddg(f'<a class="result__a" href="{url}">T</a>', 8)
+    assert mojeek[0]["url"] == ddg[0]["url"] == "https://example.com/x?a=1&b=2"
+
+
 def test_parse_ddg_respects_limit():
     assert len(search._parse_ddg(DDG_HTML, 1)) == 1
 
@@ -216,6 +229,55 @@ def test_an_empty_searxng_reply_is_not_cached(searxng):
     assert search.search("q", engine="searxng")[0]["title"] == "T"
     assert search.search("q", engine="searxng")[0]["title"] == "T"
     assert len(searxng.requests) == 2, "a reply with results is served from the cache"
+
+
+@pytest.mark.parametrize("fields, extra", [
+    ({"answers": [{"answer": "4"}]}, {"answers": ["4"]}),
+    ({"infoboxes": [{"infobox": "Box", "content": "c", "id": "u"}]},
+     {"infoboxes": [{"title": "Box", "content": "c", "url": "u"}]}),
+])
+def test_an_answer_without_results_is_a_reply(searxng, fields, extra):
+    """It ends the search, but only results are worth keeping for a repeat."""
+    searxng.pages["/search"] = _reply(results=[], **fields)
+    for _ in range(2):
+        found = search.search_detailed("q")
+        assert found == {"results": [], "engine": "searxng", "extras": extra,
+                         "attempts": [{"engine": "searxng", "outcome": "ok"}]}
+    assert len(searxng.requests) == 2
+
+
+def test_suggestions_alone_are_not_a_reply(searxng):
+    searxng.pages["/search"] = _reply(results=[], suggestions=["other"])
+    assert _outcome() == "no results"
+
+
+@pytest.mark.parametrize("url, reason", [
+    ("http://user:hunter2@127.0.0.1:{closed}", "could not connect"),
+    ("http://user:hunter2@searx.lan", "the host name did not resolve"),
+    ("http://user:hunter2@searx.lan:http", "not a usable http(s) URL"),
+    ("ftp://user:hunter2@searx.lan", "not a usable http(s) URL"),
+    ("http://user:hunter2@127.0.0.1:{to_private}", "an address that is not public"),
+])
+def test_searxng_failures_give_the_reason_but_not_the_address(transport, internal, monkeypatch, url, reason):
+    import socket
+    with socket.socket() as s:                 # a port with nothing behind it
+        s.bind(("127.0.0.1", 0))
+        closed = s.getsockname()[1]
+        internal.redirect("/search", "http://10.11.12.13/")
+        monkeypatch.setenv("NETLENS_SEARXNG_URL", url.format(closed=closed, to_private=internal.port))
+        monkeypatch.setenv("NETLENS_SEARXNG_TIMEOUT", "3")
+        outcome = _outcome()
+    assert outcome.startswith("error: ")
+    assert reason in outcome or closed and "timed out" in outcome and "{closed}" in url
+    for secret in ("127.0.0.1", "10.11.12.13", "searx.lan", "hunter2", "user", str(closed), str(internal.port)):
+        assert secret not in outcome
+
+
+def test_scraped_engine_failures_give_the_reason(transport, site, monkeypatch):
+    site.close()
+    monkeypatch.setitem(search.ENGINES, "mojeek", (lambda q: site.url + "/m?q=" + q, search._parse_mojeek))
+    outcome = search.search_detailed("q", engine="mojeek")["attempts"][0]["outcome"]
+    assert outcome.startswith("error: TransportError: ") and len(outcome) > 40
 
 
 def test_an_empty_scraped_page_is_not_cached(site, monkeypatch):

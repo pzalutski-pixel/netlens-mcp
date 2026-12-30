@@ -416,6 +416,8 @@ def _body(html, **kwargs):
     "<noscript><div>x</noscript>",
     "<svg><g><path d='M0'></svg>",
     "<table hidden><tr><td>x<td>y<tr><td>z</table>",
+    "<svg><g><path d='M0'>",
+    "<svg><foreignObject><div>x<p>y</foreignObject></svg>",
 ])
 def test_unclosed_tags_in_a_dropped_element_do_not_take_the_page_with_them(dropped):
     out = _body(f"<body><p>Before.</p>{dropped}<p>The rest of the page.</p></body>")
@@ -517,6 +519,24 @@ GROWING = {
     "digits in a style": lambda n: "<p style='font-size:" + "1" * n * 5 + "x'>a",
     "colspan": lambda n: f"<table><tr><th>a<th>b<tr><td colspan={n * 200}>a<td>b</table>",
     "rowspan": lambda n: f"<table><tr><th>a<th>b<tr><td rowspan={n * 200}>a<td>b</table>",
+    "superscripts": lambda n: "<p>10" + "<sup>6</sup>1<sub>2</sub>" * (n // 4),
+    "nested superscripts": lambda n: "<p>" + ("<sup>" * 200 + "a" + "</sup>" * 200) * (n // 200),
+    "empty superscripts": lambda n: "<sup>" * 200 + "<b></b>" * n + "1",
+    "formulas": lambda n: "<math><msup><mi>x</mi><mfrac><mn>1</mn><mi>b</mi></mfrac></msup></math>" * (n // 4),
+    "one long formula": lambda n: "<math>" + "<msup><mi>x</mi><mn>2</mn></msup>" * (n // 4) + "</math>",
+    "nested formula": lambda n: "<math>" + "<msqrt><mrow>" * 100 + "<mi>x</mi>" * n + "</math>",
+    "unclosed formulas": lambda n: "<math><msup>" * n + "<mi>x",
+    "quotes": lambda n: "<blockquote>a" * n,
+    "lines in nested quotes": lambda n: "<blockquote>" * 200 + "a<br>" * n,
+    "code in nested quotes": lambda n: "<blockquote>" * 200 + "<pre>a\nb</pre>" * (n // 4),
+    "definitions": lambda n: "<dl>" + "<dt>a<dd>b" * (n // 4) + "<dt></dt>" * (n // 4),
+    "empty items": lambda n: "<ul>" + "<li><div> </div>" * (n // 4),
+    "captions": lambda n: "<table><caption>a</caption><tr><th>a<th>b<tr><td>a<td>b</table>" * (n // 4),
+    "articles": lambda n: "<div>" * 200 + "<article>text</article>" * n,
+    "articles far apart": lambda n: ("<div>" * 200 + "<article>text</article>" + "</div>" * 200) * (n // 200),
+    "headings in articles": lambda n: "<article><h2><a>text</a></h2></article>" * (n // 4),
+    "navs": lambda n: "<p>" + "text " * n * 5 + "</p>" + "<nav>a</nav><div><footer>b</footer></div>" * (n // 4),
+    "refreshes": lambda n: ("<meta http-equiv=refresh content='" + "0" * 100 + "'>") * n,
     "wide and tall table": lambda n: "<table><tr>" + "<th>a" * (n // 4) + "<tr><td>b" * (n // 4) + "</table>",
 }
 
@@ -537,6 +557,8 @@ def test_time_grows_with_the_page_not_its_square(shape):
 
 
 def test_output_stays_in_proportion_to_the_page():
+    quotes = "<blockquote>" * 250 + "x<br>" * 1000
+    assert len(_body(quotes)) < 100 * len(quotes)
     lists = "<ul>" * 250 + "<li>x" * 1000
     assert len(_body(lists)) < 100 * len(lists)
     table = "<table><tr>" + "<th>a" * 2000 + "<tr><td>b" * 2000 + "</table>"
@@ -643,6 +665,325 @@ def test_headings_match_without_their_markup():
 
 def test_an_empty_heading_does_not_swallow_the_next_line():
     assert convert.outline("##\n\nA paragraph.\n\n## Real\n\nx").count("chars") == 1
+
+
+# --- superscripts and subscripts ------------------------------------------------
+
+
+@pytest.mark.parametrize("html, text", [
+    ("10<sup>6</sup> cells", "10^6 cells"),
+    ("10<sup>-9</sup> m and 10<sup>\u22129</sup> m", "10^-9 m and 10^\u22129 m"),
+    ("2<sup>32</sup>\u20131", "2^32\u20131"),
+    ("x<sup>n</sup>", "x^n"),
+    ("x<sup><i>n</i></sup>", "x^n"),
+    ("x<sup>n+1</sup>", "x^(n+1)"),
+    ("x<sup>(n+1)</sup>", "x^(n+1)"),
+    ("x<sup>1/2</sup>", "x^(1/2)"),
+    ("e<sup>-kt</sup> e<sup>i\u03c0</sup> e<sup>ax+b</sup>", "e^(-kt) e^(i\u03c0) e^(ax+b)"),
+    ("2<sup>2<sup>n</sup></sup>", "2^(2^n)"),
+    ("Ca<sup>2+</sup> and Cl<sup>\u2212</sup>", "Ca^2+ and Cl^\u2212"),
+    ("the <sup>14</sup>C date", "the ^14C date"),
+    ("10<sup> 6 </sup>cells", "10^6 cells"),
+    ("10<sup>6</sup>5", "10^(6)5"),
+    ("<code>2<sup>32</sup></code>", "`2^32`"),
+    ("<a href='https://o.example/'>Up to 10<sup>6</sup> users</a>", "[Up to 10^6 users](https://o.example/)"),
+])
+def test_exponents_are_marked(html, text):
+    """On the line, 10<sup>6</sup> would read 106."""
+    assert _body(f"<p>{html}</p>") == text
+
+
+@pytest.mark.parametrize("html, text", [
+    ("1<sup>st</sup>, 2<sup>nd</sup> and 1<sup>er</sup>", "1st, 2nd and 1er"),
+    ("Foo<sup>TM</sup> Bar<sup>\u00ae</sup> 20<sup>\u00b0</sup>C", "FooTM Bar\u00ae 20\u00b0C"),
+    ("said<sup>[1]</sup> so<sup>(2)</sup> page<sup>: 3</sup>", "said[1] so(2) page: 3"),
+    ("said<sup>[<a href='/n#1'>1</a>]</sup>", "said[[1](https://e.example/n#1)]"),
+    ("said<sup><a href='/n'>1</a></sup>", "said[1](https://e.example/n)"),
+    ("said<a href='/n'><sup>1</sup></a>", "said[1](https://e.example/n)"),
+    ("5<sup>*</sup>", "5*"),
+    ("<sup>Small print about the well-known offer</sup>", "Small print about the well-known offer"),
+    ("<sup>and/or</sup>", "and/or"),
+    ("a<sup></sup>b", "ab"),
+])
+def test_other_superscripts_stay_as_they_are(html, text):
+    assert _body(f"<p>{html}</p>") == text
+
+
+@pytest.mark.parametrize("html, text", [
+    ("H<sub>2</sub>O, C<sub>6</sub>H<sub>12</sub>, x<sub>i</sub>", "H2O, C6H12, xi"),
+    ("1010<sub>2</sub>", "1010_2"),
+    ("log<sub>2</sub>8 and log<sub>10</sub> 5", "log_(2)8 and log10 5"),
+    ("<sup>14</sup><sub>6</sub>C", "^14_6C"),
+    ("x<sub>1</sub><sup>2</sup>", "x1^2"),
+])
+def test_subscripts_are_marked_only_where_digits_would_join(html, text):
+    assert _body(f"<p>{html}</p>") == text
+
+
+@pytest.mark.parametrize("html, text", [
+    ("1<sup>1</sup>/<sub>2</sub> cups", "1 1/2 cups"),
+    ("<sup>3</sup>\u2044<sub>4</sub> inch", "3/4 inch"),
+    ("x<sup>2</sup>/2", "x^2/2"),
+])
+def test_fractions_set_with_a_superscript_and_a_subscript(html, text):
+    assert _body(f"<p>{html}</p>") == text
+
+
+def test_exponents_in_preformatted_text():
+    assert _body("<pre>2<sup>32</sup> 1<sup>st</sup> 10<sub>2</sub></pre>") == "```\n2^32 1st 10_2\n```"
+
+
+# --- formulas -------------------------------------------------------------------
+
+
+def _math(inside, attrs=""):
+    return _body(f"<p>so <math {attrs}>{inside}</math>.</p>").removeprefix("so ").removesuffix(".")
+
+
+QUADRATIC = """<mi>x</mi><mo>=</mo> <mfrac><mrow><mo>\u2212</mo><mi>b</mi><mo>\u00b1</mo>
+  <msqrt><msup><mi>b</mi><mn>2</mn></msup><mo>\u2212</mo><mn>4</mn><mi>a</mi><mi>c</mi></msqrt></mrow>
+  <mrow><mn>2</mn><mi>a</mi></mrow></mfrac>"""
+
+
+@pytest.mark.parametrize("mathml, text", [
+    (QUADRATIC, "x=(\u2212b\u00b1\u221a(b^2\u22124ac))/(2a)"),
+    ("<msup><mi>x</mi><mrow><mi>n</mi><mo>+</mo><mn>1</mn></mrow></msup>", "x^(n+1)"),
+    ("<msup><mfrac><mi>a</mi><mi>b</mi></mfrac><mn>2</mn></msup>", "(a/b)^2"),
+    ("<msup><mrow><mo>(</mo><mi>a</mi><mo>+</mo><mi>b</mi><mo>)</mo></mrow><mn>2</mn></msup>", "(a+b)^2"),
+    ("<msub><mi>x</mi><mn>1</mn></msub>", "x_1"),
+    ("<msubsup><mi>x</mi><mi>i</mi><mrow><mi>a</mi><mi>b</mi></mrow></msubsup>", "x_i^(ab)"),
+    ("<mroot><mi>x</mi><mn>3</mn></mroot>", "x^(1/3)"),
+    ("<mn>2</mn><mfrac><mn>1</mn><mn>2</mn></mfrac><mi>x</mi>", "2 1/2 x"),
+    ("<msub><mi>log</mi><mn>2</mn></msub><mn>8</mn>", "log_2 8"),
+    ("<munderover><mo>\u2211</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><mi>i</mi>",
+     "\u2211_(i=1)^n i"),
+    ("<mi>sin</mi><mo>\u2061</mo><mi>x</mi>", "sin x"),
+    ("<msup><mi>f</mi><mo>\u2032</mo></msup><mo>(</mo><mi>x</mi><mo>)</mo>", "f\u2032(x)"),
+    ("<mover><mi>x</mi><mo>\u00af</mo></mover>", "x\u00af"),
+    ("<mo>[</mo><mtable><mtr><mtd><mn>1</mn></mtd><mtd><mn>0</mn></mtd></mtr>"
+     "<mtr><mtd><mn>0</mn></mtd><mtd><mn>1</mn></mtd></mtr></mtable><mo>]</mo>", "[1 0; 0 1]"),
+    ("<mo>(</mo><mfrac linethickness=0><mi>n</mi><mi>k</mi></mfrac><mo>)</mo>", "(n choose k)"),
+    ("<mi>f</mi><mfenced><mi>x</mi><mi>y</mi></mfenced>", "f(x,y)"),
+    ("<mi>x</mi><mtext> if </mtext><mi>y</mi>", "x if y"),
+])
+def test_formulas_are_written_on_one_line(mathml, text):
+    assert _math(mathml) == text
+
+
+def test_the_tex_source_of_a_formula_is_preferred():
+    tex = r'<annotation encoding="application/x-tex">\frac{a}{b}</annotation>'
+    assert _math(f"<semantics><mrow><mi>a</mi></mrow>{tex}</semantics>") == r"$\frac{a}{b}$"
+    assert _math("<mi>a</mi>", r'alttext="\alpha^{2}"') == r"$\alpha^{2}$"
+    assert _math("<mi>x</mi><mo>+</mo><mn>1</mn>", 'alttext="x+1"') == "x+1"
+    other = '<annotation encoding="application/x-maple">junk</annotation>'
+    assert _math(f"<semantics><mrow><mi>a</mi></mrow>{other}</semantics>") == "a"
+
+
+def test_an_unclosed_formula_ends_where_the_page_goes_on():
+    out = _body("<p>so <math><msup><mi>x</mi><mn>2</mn><p>Then</p><h2>Next</h2><p>See <a href='/a'>this</a>.")
+    assert out == "so x^2\n\nThen\n\n## Next\n\nSee [this](https://e.example/a)."
+
+
+def test_a_displayed_formula_has_its_own_line():
+    assert _body("<p>so<math display=block><mi>x</mi></math>holds</p>") == "so\nx\nholds"
+
+
+# --- quotes, captions and lists ---------------------------------------------------
+
+
+def test_every_line_of_a_quote_is_marked():
+    """Otherwise the quoted words read as the author's own."""
+    out = _body("<p>Alice wrote:</p><blockquote><p>It is safe.</p><p>Use it.</p></blockquote><p>I disagree.</p>")
+    assert out == "Alice wrote:\n\n> It is safe.\n>\n> Use it.\n\nI disagree."
+
+
+def test_blocks_inside_a_quote_are_marked_too():
+    out = _body("<blockquote><h3>Head</h3><ul><li>a<li>b</ul><pre>if x:\n\n  y</pre>"
+                "<table><tr><th>A<th>B<tr><td>1<td>2</table><blockquote>older<pre>z\nw</pre></blockquote>"
+                "</blockquote><p>after</p>")
+    quote, after = out.rsplit("\n\n", 1)
+    assert after == "after"
+    assert quote.split("\n") == [
+        "> ### Head", ">", "> - a", "> - b", ">", "> ```", "> if x:", ">", ">   y", "> ```", ">",
+        "> | A | B |", "> | --- | --- |", "> | 1 | 2 |", ">",
+        "> > older", "> >", "> > ```", "> > z", "> > w", "> > ```"]
+
+
+def test_a_quote_in_a_list_or_a_cell():
+    assert _body("<ul><li>x<blockquote>q</blockquote><li>y</ul>") == "- x\n\n> q\n\n- y"
+    assert "| q | 2 |" in _body("<table><tr><th>A<th>B<tr><td><blockquote>q</blockquote><td>2</table>")
+
+
+def test_a_table_caption_appears_above_the_table():
+    out = _body("<table><caption>Revenue, <b>in millions</b></caption><tr><th>Y<th>R<tr><td>1<td>5</table>")
+    assert out == "Revenue, **in millions**\n\n| Y | R |\n| --- | --- |\n| 1 | 5 |"
+
+
+def test_terms_and_definitions_have_their_own_lines():
+    out = _body("<dl><dt>timeout</dt><dd>Seconds to wait</dd><dt>retries</dt><dd>How many</dd></dl>")
+    assert out == "timeout\nSeconds to wait\nretries\nHow many"
+
+
+def test_block_elements_do_not_run_together():
+    out = _body("<figure><figcaption>Fig 1</figcaption></figure><details><summary>More</summary>Body</details>"
+                "<address>Addr</address><select><option>A</option><option>B</option></select>")
+    assert out.split() == ["Fig", "1", "More", "Body", "Addr", "A", "B"]
+
+
+def test_list_text_stays_on_the_line_of_its_marker():
+    out = _body("<ul><li><p>One</p></li><li> <div><p>Two</p></div><ul><li><p>Nested</p></li></ul></li></ul>"
+                "<ol><li><p>S1</p></li></ol>")
+    assert [line for line in out.split("\n") if line] == ["- One", "- Two", "    - Nested", "1. S1"]
+
+
+@pytest.mark.parametrize("inside, text", [
+    ("<h3>T</h3>x", "-\n\n### T\n\nx"),
+    ("<pre>c</pre>", "-\n\n```\nc\n```"),
+    ("<ul><li>n</ul>", "-\n    - n"),
+    ("", "-\nafter"),
+])
+def test_list_items_that_start_with_a_block(inside, text):
+    out = _body(f"<ul><li>{inside}</li></ul>after")
+    assert out.startswith(text) and out.endswith("after")
+
+
+def test_list_numbers_are_the_ones_shown():
+    assert _body("<ol start=4><li>a<li>b<li value=9>c<li>d</ol>") == "4. a\n5. b\n9. c\n10. d"
+    assert _body("<ol start=x><li>a<li value=''>b</ol><ol start=0><li>c</ol>") == "1. a\n2. b\n\n0. c"
+
+
+# --- which part of the page --------------------------------------------------------
+
+
+def _post(name, words, heading="h2"):
+    return f"<article><{heading}>{name}</{heading}><p>{(name + ' says so. ') * words}</p></article>"
+
+
+def _card(name):
+    return f"<article><h3><a href='/{name}'>{name}</a></h3><p>{(name + ' in short. ') * 12}</p></article>"
+
+
+def test_every_post_of_a_thread_is_returned():
+    posts = _post("Ann", 60) + _post("Bob", 20) + _post("Cy", 25)
+    page = (f"<body><header>SITE HEADER</header><div id=wrap><h1>Thread</h1><div>{posts}</div></div>"
+            "<aside>SIDEBAR</aside></body>")
+    out = _body(page)
+    assert all(f"{name} says so." in out for name in ("Ann", "Bob", "Cy"))
+    assert "SITE" not in out and "SIDEBAR" not in out
+
+
+def test_posts_in_wrappers_of_their_own_are_all_returned():
+    page = "<body><p>Stray.</p><div>" + "".join(
+        f"<div><div>{_post(name, 20)}</div></div>" for name in ("Ann", "Bob", "Cy")) + "</div></body>"
+    out = _body(page)
+    assert all(f"{name} says so." in out for name in ("Ann", "Bob", "Cy")) and "Stray" not in out
+
+
+def test_the_entries_of_a_blog_are_all_returned():
+    out = _body("<body>" + "".join(_card(name) for name in ("One", "Two", "Three")) + "</body>")
+    assert all(f"{name} in short." in out for name in ("One", "Two", "Three"))
+
+
+def test_teasers_next_to_an_article_do_not_pull_in_the_page():
+    teasers = "".join(_card(f"Teaser{i}") for i in range(12))
+    out = _body(f"<body><p>{'PAGE TEXT ' * 40}</p>{_post('Story', 60, 'h1')}<div>{teasers}</div></body>")
+    assert "Story says so." in out and "PAGE TEXT" not in out and "Teaser" not in out
+
+
+def test_cards_as_long_as_the_longest_article_are_not_teasers():
+    promo = "<article><h3>Promo</h3><p>" + "Promo text. " * 24 + "</p></article>"
+    out = _body(f"<body>{promo}{''.join(_card(name) for name in ('One', 'Two', 'Three'))}</body>")
+    assert "Promo text." in out and "Three in short." in out
+
+
+def test_an_article_that_dominates_is_returned_alone_with_a_note():
+    page = f"<body>{_post('Story', 300)}<div>{_post('Reply', 40)}</div></body>"
+    res = convert.page_to_markdown(page)
+    assert "Reply" not in res["markdown"]
+    assert res["left_out"].startswith("604 characters of text in other articles on this page were left out")
+    assert "mode='full' keeps them" in res["left_out"]
+    full = convert.page_to_markdown(page, mode="full")
+    assert "Reply says so." in full["markdown"] and full["left_out"] is None
+
+
+def test_main_is_preferred_to_the_articles_in_it():
+    out = _body(f"<body><main><p>Intro text.</p>{_post('Ann', 30)}{_post('Bob', 5)}</main></body>")
+    assert "Intro text." in out and "Bob says so." in out
+
+
+PROSE = "A sentence of the actual content. " * 20
+
+
+def test_page_level_header_aside_and_footer_are_left_out_without_a_landmark():
+    page = (f"<body><header>HEADER {PROSE[:200]}</header><nav>NAV</nav><div><section><header>Part one</header>"
+            f"<p>{PROSE}</p><aside>A remark.</aside></section></div><div><aside>ASIDE {PROSE[:200]}</aside></div>"
+            "<footer>FOOTER</footer></body>")
+    out = _body(page)
+    assert "actual content" in out and "Part one" in out and "A remark." in out
+    assert not any(word in out for word in ("HEADER", "NAV", "ASIDE", "FOOTER"))
+    full = _body(page, mode="full")
+    assert all(word in full for word in ("HEADER", "NAV", "ASIDE", "FOOTER"))
+
+
+@pytest.mark.parametrize("tag", ["header", "nav", "aside", "footer"])
+def test_content_that_sits_in_page_chrome_is_kept(tag):
+    assert "actual content" in _body(f"<body><{tag}><p>{PROSE}</p></{tag}><div><p>Short.</p></div></body>")
+    assert "actual content" in _body(f"<body><{tag}><p>{PROSE}")
+    assert _body(f"<body><{tag}><a href='/x'>Only link</a></{tag}></body>") == "[Only link](https://e.example/x)"
+
+
+READING = "<h2>Reading</h2><ul>" + "".join(
+    f"<li><a href='https://o.example/{i}'>A recommended title, number {i}</a></li>" for i in range(12)) + "</ul>"
+
+
+def test_blocks_of_links_are_left_out_of_an_article_with_a_note():
+    res = convert.page_to_markdown(f"<body><main><p>{PROSE * 3}</p>{READING}</main></body>")
+    assert "recommended title" not in res["markdown"]
+    assert res["left_out"] == ("350 characters of text in blocks of links on this page were left out; "
+                               "mode='full' keeps them")
+
+
+def test_full_mode_keeps_blocks_of_links():
+    page = (f"<body><nav>{READING}</nav><main><p>{PROSE * 3}</p>{READING}<div hidden>HIDDEN</div>"
+            "<div class=adsbygoogle>ADVERT</div></main></body>")
+    res = convert.page_to_markdown(page, mode="full")
+    assert res["markdown"].count("recommended title, number 11") == 2 and res["left_out"] is None
+    assert "HIDDEN" not in res["markdown"] and "ADVERT" not in res["markdown"]
+
+
+def test_trivial_amounts_left_out_get_no_note():
+    menu = "<ul>" + "<li><a href='/x'>Menu entry</a></li>" * 25 + "</ul>"
+    res = convert.page_to_markdown(f"<body><main><p>{PROSE * 20}</p>{menu}</main></body>")
+    assert "Menu entry" not in res["markdown"] and res["left_out"] is None
+    res = convert.page_to_markdown(f"<body>{_post('Story', 60)}<article>Tiny.</article></body>")
+    assert "Tiny." not in res["markdown"] and res["left_out"] is None
+
+
+# --- pages without text ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("html", ["", "<html><head><script src=a.js></script></head><body><div id=root></div>",
+                                  "<title>App</title><img src=x>"])
+def test_a_page_without_text_says_so(html):
+    warning = convert.page_to_markdown(html)["warning"]
+    assert warning.startswith(f"No readable text was found in {len(html)} characters of HTML")
+
+
+@pytest.mark.parametrize("content, target", [
+    ("0; url=/en/latest/", "https://e.example/en/latest/"),
+    ("0;URL='next page.html'", "https://e.example/dir/next%20page.html"),
+    (" 5 , https://o.example/", "https://o.example/"),
+    ("0 /plain", "https://e.example/plain"),
+    ("300", ""), ("0; url=", ""), ("0; url=page#top", ""), ("0; url=javascript:alert(1)", ""), ("x", ""),
+])
+def test_where_a_refresh_leads(content, target):
+    html = f'<head><meta http-equiv="Refresh" content="{content}"></head>'
+    assert convert.page_to_markdown(html, "https://e.example/dir/page")["refresh"] == target
+
+
+def test_a_refresh_for_browsers_without_scripts_is_not_reported():
+    html = "<head><noscript><meta http-equiv=refresh content='0; url=/nojs'></noscript></head><p>Text."
+    assert convert.page_to_markdown(html, "https://e.example/")["refresh"] == ""
 
 
 # --- links --------------------------------------------------------------------

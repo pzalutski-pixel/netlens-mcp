@@ -5,7 +5,7 @@ NOT summarized. Pair with web_fetch to read the full page content.
 Engines are pluggable and selectable:
 
 * ``auto`` (default) tries each engine in DEFAULT_ORDER and returns the first
-  that yields results — so a rate-limit/challenge page on one falls through to
+  that yields results, or a direct answer — so a rate-limit/challenge page on one falls through to
   the next.
 * A specific engine can be forced by name (``duckduckgo``, ``bing``, ``mojeek``,
   ``searxng``), via the web_search ``engine`` argument or the
@@ -25,7 +25,7 @@ import re
 import urllib.parse
 from html import unescape
 
-from netlens_mcp import fetcher
+from netlens_mcp import fetcher, guard
 
 DDG_HTML = "https://html.duckduckgo.com/html/"
 BING_HTML = "https://www.bing.com/search"
@@ -79,18 +79,17 @@ def _ddg_real_url(href: str) -> str:
 
 def _parse_ddg(html: str, limit: int) -> list[dict]:
     results: list[dict] = []
-    for m in re.finditer(r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html, re.S):
-        results.append({"title": _strip_tags(m.group(2)), "url": _ddg_real_url(m.group(1)), "snippet": ""})
-        if len(results) >= limit:
-            break
-    snippets = [
-        _strip_tags(m.group(1))
-        for m in re.finditer(r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>', html, re.S)
-    ]
-    for i, snippet in enumerate(snippets):
-        if i < len(results):
-            results[i]["snippet"] = snippet
-    return results[:limit]
+    links = list(re.finditer(r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>', html, re.S))
+    ends = [m.start() for m in links[1:]] + [len(html)]
+    for m, end in zip(links[:limit], ends):
+        # Not every result has a snippet, so it is looked for before the next result.
+        snip = re.search(r'<a[^>]*class="result__snippet"[^>]*>(.*?)</a>', html[m.end():end], re.S)
+        results.append({
+            "title": _strip_tags(m.group(2)),
+            "url": _ddg_real_url(unescape(m.group(1))),
+            "snippet": _strip_tags(snip.group(1)) if snip else "",
+        })
+    return results
 
 
 # --- Bing (www.bing.com/search) --------------------------------------------
@@ -139,7 +138,7 @@ def _parse_mojeek(html: str, limit: int) -> list[dict]:
                 or re.search(r"<p[^>]*>(.*?)</p>", chunk, re.S))
         results.append({
             "title": _strip_tags(link.group(2)),
-            "url": link.group(1),
+            "url": unescape(link.group(1)),
             "snippet": _strip_tags(snip.group(1)) if snip else "",
         })
         if len(results) >= limit:
@@ -183,7 +182,7 @@ def _searxng(query: str, limit: int, page: int = 1, time_range: str | None = Non
     Returns (results, outcome, extras). `extras` carries the direct answers,
     infoboxes and suggestions SearXNG assembles from its upstreams — material a
     scraped results page does not expose, and which often answers the question
-    outright.
+    outright. An answer or infobox is a reply even when there are no results.
 
     A self-hosted instance is usually on the local network, where "unreachable"
     means the box is off rather than the internet being slow. It is tried first in
@@ -210,8 +209,14 @@ def _searxng(query: str, limit: int, page: int = 1, time_range: str | None = Non
     # The operator chose this address, and it is usually a private one.
     # An empty reply is often a moment's trouble upstream, so only one with results
     # is worth repeating from the cache.
-    res = fetcher.fetch(url, timeout=timeout, connect_timeout=min(3, timeout), trusted=True,
-                        cacheable=lambda r: bool((_searxng_payload(r) or {}).get("results")))
+    try:
+        res = fetcher.fetch(url, timeout=timeout, connect_timeout=min(3, timeout), trusted=True,
+                            cacheable=lambda r: bool((_searxng_payload(r) or {}).get("results")))
+    except (fetcher.TransportError, guard.BlockedAddress, guard.UnresolvedHost) as e:
+        # The full message names the address, which is the operator's business.
+        return [], f"error: {e.reason}", {}
+    except ValueError:
+        return [], "error: NETLENS_SEARXNG_URL, or what it redirects to, is not a usable http(s) URL", {}
     if res.get("status") != 200:
         return [], f"HTTP {res.get('status')}", {}
     data = _searxng_payload(res)
@@ -234,7 +239,7 @@ def _searxng(query: str, limit: int, page: int = 1, time_range: str | None = Non
         ]
     if data.get("suggestions"):
         extras["suggestions"] = data["suggestions"][:8]
-    if results:
+    if results or "answers" in extras or "infoboxes" in extras:
         return results, "ok", extras
     down = _unresponsive(data)
     return [], "no results" + (f" (unresponsive upstreams: {down})" if down else ""), extras
@@ -309,11 +314,13 @@ def search_detailed(query: str, limit: int | None = None, engine: str | None = N
         except Exception as e:
             # A failure on one engine must not abandon the chain — that is the whole
             # point of having one. But swallowing it entirely would hide a genuine
-            # bug behind an innocent-looking "no results", so it is recorded.
-            attempts.append({"engine": name, "outcome": f"error: {type(e).__name__}"})
+            # bug behind an innocent-looking "no results", so it is recorded. The URL of a
+            # scraped engine is no secret; SearXNG reports its own failures.
+            detail = f": {e}" if name != "searxng" else ""
+            attempts.append({"engine": name, "outcome": f"error: {type(e).__name__}{detail}"})
             continue
         attempts.append({"engine": name, "outcome": outcome})
-        if results:
+        if results or outcome == "ok":     # "ok" without results is a direct answer
             return {"results": results, "engine": name, "attempts": attempts, "extras": extras}
 
     return {"results": [], "engine": None, "attempts": attempts, "extras": {}}

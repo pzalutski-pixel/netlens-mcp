@@ -19,12 +19,12 @@ sent to it. Both transports connect only to the addresses that check approved.
 """
 
 import base64
+import codecs
 import http.client
 import http.cookiejar
 import ipaddress
 import os
 import re
-import shutil
 import socket
 import ssl
 import subprocess
@@ -60,21 +60,17 @@ _REDIRECTS = {301, 302, 303, 307, 308}
 _MAX_REDIRECTS = 20            # the limit browsers use
 _CHUNK = 64 * 1024
 
-_META_CHARSET_RE = re.compile(
-    rb"""<meta[^>]+charset=["']?\s*([a-zA-Z0-9_\-]+)""", re.I
-)
-_CT_CHARSET_RE = re.compile(r"charset=[\"']?([a-zA-Z0-9_\-]+)", re.I)
-
-
 class TransportError(RuntimeError):
     """The request failed before a usable response arrived.
 
-    `transient` marks failures a second attempt can plausibly get past.
+    `transient` marks failures a second attempt can plausibly get past. `reason` says
+    what went wrong without naming the server, for callers that must not reveal it.
     """
 
-    def __init__(self, message: str, transient: bool = False):
+    def __init__(self, message: str, transient: bool = False, reason: str = ""):
         super().__init__(message)
         self.transient = transient
+        self.reason = reason or "the request failed"
 
 
 class _Response(NamedTuple):
@@ -92,26 +88,80 @@ class _Response(NamedTuple):
 # ---------------------------------------------------------------------------
 
 
-def _charset_from(content_type: str, head: bytes) -> str:
-    """Best-effort charset: Content-Type header first, then an HTML <meta>, else utf-8."""
-    m = _CT_CHARSET_RE.search(content_type or "")
-    if m:
-        return m.group(1)
-    m = _META_CHARSET_RE.search(head[:4096])
-    if m:
-        try:
-            return m.group(1).decode("ascii")
-        except UnicodeDecodeError:
-            pass
-    return "utf-8"
+_CT_CHARSET_RE = re.compile(r"charset\s*=\s*[\"']?\s*([a-zA-Z0-9_.:\-]+)", re.I)
+_META_CHARSET_RE = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([a-zA-Z0-9_.:\-]+)""", re.I)
+_XML_CHARSET_RE = re.compile(rb"""\s*<\?xml[^>]*?\sencoding\s*=\s*["']([a-zA-Z0-9_.:\-]+)""")
+
+_BYTE_ORDER_MARKS = ((b"\xef\xbb\xbf", "utf-8"), (b"\xfe\xff", "utf-16-be"), (b"\xff\xfe", "utf-16-le"))
+
+# Labels that browsers read as a different or larger character set than Python does,
+# from the WHATWG Encoding Standard: a page labelled iso-8859-1 is written in
+# windows-1252 as a rule, curly quotes included. Labels are compared with "_" as "-".
+# Labels that are not listed mean the same to both.
+_BROWSER_CHARSETS = {
+    label: codec for codec, labels in {
+        "cp1252": "ansi-x3.4-1968 ascii us-ascii cp819 ibm819 csisolatin1 iso-8859-1 iso-ir-100 iso8859-1 "
+                  "iso88591 l1 latin1 latin-1 x-cp1252 x-user-defined",
+        "cp1254": "csisolatin5 iso-8859-9 iso-ir-148 iso8859-9 iso88599 l5 latin5 x-cp1254",
+        "cp874": "dos-874 iso-8859-11 iso8859-11 iso885911 tis-620 windows-874",
+        "gb18030": "chinese csgb2312 csiso58gb231280 gb2312 gb-2312 gb-2312-80 gbk iso-ir-58 x-gbk",
+        "big5hkscs": "big5 big5-hkscs cn-big5 csbig5 x-x-big5",
+        "cp932": "csshiftjis ms932 ms-kanji shift-jis sjis windows-31j x-sjis",
+        "euc_jp": "cseucpkdfmtjapanese x-euc-jp",
+        "cp949": "cseuckr csksc56011987 euc-kr iso-ir-149 korean ks-c-5601-1987 ks-c-5601-1989 ksc5601 "
+                 "ksc-5601 windows-949",
+        "cp1250": "x-cp1250", "cp1251": "x-cp1251", "cp1253": "x-cp1253", "cp1255": "x-cp1255",
+        "cp1256": "x-cp1256", "cp1257": "x-cp1257", "cp1258": "x-cp1258",
+        "koi8_r": "koi koi8", "koi8_u": "koi8-ru",
+        "iso8859_6": "iso88596 iso-8859-6-e iso-8859-6-i csiso88596e csiso88596i",
+        "iso8859_7": "iso88597 sun-eu-greek",
+        "iso8859_8": "iso88598 iso-8859-8-e iso-8859-8-i csiso88598e csiso88598i logical visual",
+        "mac_roman": "mac x-mac-roman csmacintosh", "mac_cyrillic": "x-mac-cyrillic x-mac-ukrainian",
+        "utf-8": "unicode-1-1-utf-8 unicode11utf8 unicode20utf8 x-unicode20utf8",
+        "utf-16-le": "utf-16 utf-16le csunicode iso-10646-ucs-2 ucs-2 unicode unicodefeff",
+        "utf-16-be": "utf-16be unicodefffe",
+        "iso8859_15": "iso885915 csisolatin9",
+        **{f"iso8859_{n}": f"iso8859{n}" for n in (2, 3, 4, 5, 10, 13, 14)},
+    }.items() for label in labels.split()
+}
+
+# Codecs that Python looks up by name like a character set, but that no page is written
+# in. Some are not text, some take time that grows with the square of the page.
+_NOT_CHARSETS = {"idna", "mbcs", "oem", "punycode", "raw-unicode-escape", "undefined", "unicode-escape", "utf-7"}
+
+
+def _codec(label: str) -> str | None:
+    """The Python codec for a charset label, or None when it is not known."""
+    label = label.partition(":")[0]    # iso_8859-1:1987
+    known = _BROWSER_CHARSETS.get(label.lower().replace("_", "-"))
+    if known:
+        return known
+    try:
+        name = codecs.lookup(label).name
+        "".encode(name)                # rules out codecs that do not turn text into bytes
+    except (LookupError, ValueError):
+        return None
+    return None if name.replace("_", "-") in _NOT_CHARSETS else name
+
+
+def _charset_from(content_type: str, body: bytes) -> str:
+    """The codec for a body: a byte order mark decides, then the Content-Type header,
+    then what the document says about itself, and utf-8 when nothing does."""
+    for mark, codec in _BYTE_ORDER_MARKS:
+        if body.startswith(mark):
+            return codec
+    header = _CT_CHARSET_RE.search(content_type or "")
+    codec = _codec(header.group(1)) if header else None
+    if codec:
+        return codec
+    declared = _XML_CHARSET_RE.match(body[:1024]) or _META_CHARSET_RE.search(body[:4096])
+    codec = _codec(declared.group(1).decode("ascii")) if declared else None
+    # A declaration that could be read byte by byte is not in UTF-16, whatever it says.
+    return "utf-8" if not codec or codec.startswith("utf-16") else codec
 
 
 def _decode(body: bytes, content_type: str) -> str:
-    charset = _charset_from(content_type, body)
-    try:
-        text = body.decode(charset, "replace")
-    except (LookupError, TypeError):
-        text = body.decode("utf-8", "replace")
+    text = body.decode(_charset_from(content_type, body), "replace")
     return text.removeprefix("\ufeff")   # a byte order mark is not part of the text
 
 
@@ -219,11 +269,34 @@ def _proxy_for(url: str) -> str | None:
 # once, and spending it again doubles how long a dead host stalls the caller.
 _TRANSIENT_CURL = {7, 18, 56}
 
+_CURL_REASONS = {
+    5: "the proxy's name did not resolve", 6: "the host name did not resolve", 7: "could not connect",
+    18: "the response was cut short", 28: "timed out", 35: "the TLS handshake failed",
+    52: "the server closed the connection without a response", 56: "the connection was lost",
+    60: "the TLS certificate was not accepted",
+}
+
 # curl is told to connect here whatever host the URL names, and this name exists
 # only in the --resolve entry that maps it to the checked addresses. That holds
 # even for a URL curl reads differently from Python, and if the mapping were ever
 # missing the name could not resolve at all (.invalid is reserved, RFC 2606).
 _PINNED = "netlens-pinned.invalid"
+
+
+def _find_curl() -> str | None:
+    """The first curl in the folders on PATH, or None.
+
+    Relative entries are skipped, and `shutil.which` is not used, because on Windows
+    it looks in the current folder first. That is often a project folder, and a curl
+    lying there is not the user's.
+    """
+    name = "curl.exe" if os.name == "nt" else "curl"
+    for folder in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        folder = folder.strip('"')
+        path = os.path.join(folder, name)
+        if os.path.isabs(folder) and os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return None
 
 
 def _connection_args(target: guard.Target, proxy: str | None) -> tuple[list[str], dict]:
@@ -271,7 +344,7 @@ def _parse_header_dump(raw: bytes) -> tuple[int | None, dict[str, str]]:
 def _via_curl(url: str, target: guard.Target, timeout: float, max_bytes: int | None,
               connect_timeout: float | None, proxy: str | None, workdir: str) -> _Response | None:
     """One request with curl, or None when curl is not installed."""
-    curl = shutil.which("curl")
+    curl = _find_curl()
     if not curl:
         return None
     where, env = _connection_args(target, proxy)
@@ -279,7 +352,7 @@ def _via_curl(url: str, target: guard.Target, timeout: float, max_bytes: int | N
     # redirect following. --globoff stops [] and {} in a URL being expanded into
     # several requests. The cookie jar carries cookies to the next hop, which sites
     # that bounce through a cookie-setting page need.
-    cmd = [os.path.abspath(curl), "-q", "-sS", "--globoff", "--proto", "=http,https", "--compressed",
+    cmd = [curl, "-q", "-sS", "--globoff", "--proto", "=http,https", "--compressed",
            "-b", "cookies", "-c", "cookies", "-D", "headers", "--suppress-connect-headers",
            "--max-time", f"{timeout:.2f}", "-A", USER_AGENT, *where]
     if connect_timeout:
@@ -309,10 +382,13 @@ def _via_curl(url: str, target: guard.Target, timeout: float, max_bytes: int | N
                 break
         error = proc.stderr.read()
     if proc.returncode != 0 and not truncated:
-        message = error.decode("utf-8", "replace").strip() or "request failed"
+        code = proc.returncode
+        message = error.decode("utf-8", "replace").strip().removeprefix(f"curl: ({code}) ") or "request failed"
         message = message.replace(_PINNED, target.host)
-        raise TransportError(f"curl error ({proc.returncode}): {message}",
-                             transient=proc.returncode in _TRANSIENT_CURL)
+        if proxy:                      # it may hold a password
+            message = message.replace(proxy, "the proxy")
+        raise TransportError(f"curl error ({code}): {message}", transient=code in _TRANSIENT_CURL,
+                             reason=_CURL_REASONS.get(code, f"curl error {code}"))
 
     try:
         with open(os.path.join(workdir, "headers"), "rb") as f:
@@ -386,6 +462,16 @@ class _PinnedHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
         return self.do_open(connect, req)
 
 
+_URLLIB_REASONS = (
+    (TimeoutError, "timed out"),
+    (ConnectionRefusedError, "could not connect"),
+    (ConnectionError, "the connection was lost"),
+    (http.client.IncompleteRead, "the response was cut short"),
+    (ssl.SSLCertVerificationError, "the TLS certificate was not accepted"),
+    (ssl.SSLError, "the TLS handshake failed"),
+)
+
+
 class _AnyStatus(urllib.request.HTTPErrorProcessor):
     """Return every response as it is. The default turns 4xx/5xx into exceptions
     and follows 3xx by itself; here both are the caller's to handle."""
@@ -437,10 +523,13 @@ def _via_urllib(url: str, target: guard.Target, timeout: float, max_bytes: int |
             content_type = resp.headers.get("Content-Type", "")
             status = resp.status
     except (OSError, http.client.HTTPException) as e:
-        cause = getattr(e, "reason", None) or e
+        cause = getattr(e, "reason", None)
+        cause = cause if isinstance(cause, Exception) else e
         raise TransportError(
             f"request failed: {str(cause) or type(cause).__name__}",
-            transient=isinstance(cause, (ConnectionError, http.client.IncompleteRead))) from e
+            transient=isinstance(cause, (ConnectionError, http.client.IncompleteRead)),
+            reason=next((text for kind, text in _URLLIB_REASONS if isinstance(cause, kind)),
+                        type(cause).__name__)) from e
     return _Response(status, content_type, location,
                      bytes(body[:max_bytes]) if truncated else bytes(body), truncated)
 
@@ -524,14 +613,16 @@ def _follow(url: str, timeout: float, max_bytes: int | None, connect_timeout: fl
                                  must_resolve=proxy is None)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TransportError(f"timed out after {timeout:g}s while following redirects")
+                raise TransportError(f"timed out after {timeout:g}s while following redirects",
+                                     reason="timed out")
             response = _via_curl(url, target, remaining, max_bytes, connect_timeout, proxy, workdir)
             if response is None:
                 response = _via_urllib(url, target, remaining, max_bytes, connect_timeout, proxy, cookies)
             if response.status not in _REDIRECTS or not response.location:
                 return url, response
             url = _normalize(urllib.parse.urljoin(url, response.location))
-    raise TransportError(f"gave up after {_MAX_REDIRECTS} redirects")
+    message = f"gave up after {_MAX_REDIRECTS} redirects"
+    raise TransportError(message, reason=message)
 
 
 def fetch(url: str, timeout: float = 30, max_bytes: int | None = None,

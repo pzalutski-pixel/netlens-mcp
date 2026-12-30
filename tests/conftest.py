@@ -128,7 +128,7 @@ def internal():
 def transport(request, monkeypatch):
     """Run the test once per transport."""
     if request.param == "urllib":
-        monkeypatch.setattr(fetcher.shutil, "which", lambda name: None)
-    elif not fetcher.shutil.which("curl"):
+        monkeypatch.setattr(fetcher, "_find_curl", lambda: None)
+    elif not fetcher._find_curl():
         pytest.skip("curl is not installed")
     return request.param

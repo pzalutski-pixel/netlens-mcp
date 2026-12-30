@@ -11,13 +11,15 @@ from netlens_mcp import fetcher, guard
 
 
 def test_charset_from_content_type_header():
-    assert fetcher._charset_from("text/html; charset=Shift_JIS", b"") == "Shift_JIS"
-    assert fetcher._charset_from('text/html; charset="utf-16"', b"") == "utf-16"
+    assert fetcher._charset_from("text/html; charset=windows-1251", b"") == "cp1251"
+    assert fetcher._charset_from('text/html; charset="utf-16"', b"") == "utf-16-le"
 
 
 def test_charset_from_meta_tag_when_no_header():
     head = b'<html><head><meta charset="iso-8859-1"></head>'
-    assert fetcher._charset_from("", head).lower() == "iso-8859-1"
+    assert fetcher._charset_from("", head) == "cp1252"
+    head = b'<meta http-equiv="Content-Type" content="text/html; charset = koi8-r">'
+    assert fetcher._charset_from("text/html", head) == "koi8-r"
 
 
 def test_charset_defaults_to_utf8():
@@ -37,6 +39,50 @@ def test_decode_bad_charset_falls_back_without_crashing():
 
 def test_byte_order_mark_is_removed():
     assert fetcher._decode(b"\xef\xbb\xbf# Title", "text/plain") == "# Title"
+
+
+@pytest.mark.parametrize("label, codec, text", [
+    ("iso-8859-1", "cp1252", "\u201cIt\u2019s 5\u20ac\u201d \u2013 caf\u00e9"),
+    ("us-ascii", "cp1252", "\u201cquoted\u201d"),
+    ("ISO_8859-1:1987", "cp1252", "\u2019"),
+    ("iso-8859-9", "cp1254", "\u201c\u015f\u201d"),
+    ("gb2312", "gbk", "\u6731\u9555\u57fa"),
+    ("shift_jis", "cp932", "\u2460\u9ad9"),
+    ("ks_c_5601-1987", "cp949", "\ub620"),
+    ("tis-620", "cp874", "\u201c\u0e01\u201d"),
+    ("x-cp1251", "cp1251", "\u041f\u0440\u0438"),
+    ("iso88592", "iso8859-2", "\u0142"),
+    ("utf8", "utf-8", "\u0142"),
+])
+def test_charset_labels_mean_what_they_mean_to_browsers(label, codec, text):
+    """Pages labelled iso-8859-1 are written in windows-1252, and so on."""
+    body = text.encode(codec)
+    assert fetcher._decode(body, f"text/html; charset={label}") == text
+    assert fetcher._decode(b"<meta charset=" + label.encode() + b">" + body, "text/html").endswith(text)
+
+
+def test_an_xml_declaration_names_the_charset():
+    body = "<?xml version='1.0' encoding='windows-1251'?><a>\u041f\u0440\u0438</a>".encode("cp1251")
+    assert "\u041f\u0440\u0438" in fetcher._decode(body, "application/rss+xml")
+
+
+@pytest.mark.parametrize("mark, codec", [
+    (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be"), (b"\xef\xbb\xbf", "utf-8"),
+])
+@pytest.mark.parametrize("content_type", ["text/plain", "text/html; charset=iso-8859-1"])
+def test_a_byte_order_mark_wins_over_any_label(mark, codec, content_type):
+    assert fetcher._decode(mark + "h\u00e9llo".encode(codec), content_type) == "h\u00e9llo"
+
+
+@pytest.mark.parametrize("label", [
+    "punycode", "idna", "rot13", "hex", "unicode_escape", "utf-7", "bogus", "..", "utf-16"])
+def test_labels_that_are_no_charset_of_a_page(label):
+    """The next source is used: here what the page itself says, and then utf-8."""
+    page = f"<meta charset={label}>caf\u00e9".encode()
+    assert fetcher._decode(page, "text/html").endswith("caf\u00e9")
+    if label != "utf-16":
+        page = b"<meta charset=windows-1251>" + "\u041f".encode("cp1251")
+        assert fetcher._decode(page, f"text/html; charset={label}").endswith("\u041f")
 
 
 # --- URLs -------------------------------------------------------------------
@@ -341,6 +387,15 @@ def test_unknown_host_is_not_retried(monkeypatch):
     with pytest.raises(guard.UnresolvedHost):
         fetcher.fetch("https://nope.invalid")
     assert len(lookups) == 1, "a name that does not resolve will not resolve on retry"
+
+
+def test_a_proxy_password_does_not_appear_in_errors(monkeypatch, dns):
+    if not fetcher._find_curl():
+        pytest.skip("curl is not installed")
+    monkeypatch.setenv("http_proxy", "nonsense://me:hunter2@proxy.example:1")
+    with pytest.raises(fetcher.TransportError) as e:
+        fetcher.fetch("http://site.example/")
+    assert "hunter2" not in str(e.value)
 
 
 def test_a_failed_connection_names_the_host_that_was_asked_for(transport, site, dns):

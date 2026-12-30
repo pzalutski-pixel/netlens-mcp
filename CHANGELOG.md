@@ -4,6 +4,55 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-30
+
+### Security
+- **Files in the folder the server was started from could run.** MCP clients start
+  servers in the project folder. The npm launcher ran a `json.py` found there in place of
+  Python's own module, and on Windows a `python3.cmd`; on Windows a `curl.cmd` or
+  `curl.exe` there could also run on the first fetch. Opening an untrusted project was
+  enough. An innocent file with such a name, a `queue.py` for example, kept the server
+  from starting. Python and `curl` are now taken only from absolute folders on `PATH`,
+  and nothing is imported from the current folder. All earlier versions are affected, on
+  npm; with `uvx` or `pip` only the `curl` part applies.
+
+### Changed
+- **`mode="full"` returns the whole page.** It used to drop blocks of links, although it
+  was described as keeping everything. Only hidden elements and ad slots are left out.
+- **Article mode says what it left out.** A short note gives the size of other articles
+  and blocks of links that were not returned, when there was a good deal of them.
+- Every status other than 200 is reported. A `202`, which bot challenges are often served
+  with, used to go unmentioned.
+- Feeds, sitemaps and other XML are returned as they are. The HTML converter dropped the
+  title of every feed item and all CDATA text.
+- Stopping the npm launcher with a signal stops the server too.
+
+### Fixed
+- **Exponents were joined to the number before them.** `10<sup>6</sup>` came back as
+  `106`, and formulas lost their fractions and roots. They now read `10^6` and
+  `x=(−b±√(b^2−4ac))/(2a)`, or as TeX when the page carries the source.
+- **Only one post of a thread was returned** when each was an `<article>` of its own.
+- **Quoted text read as the author's.** Only the first line of a quote was marked, and
+  that line was usually empty. Every line is marked now.
+- Pages without any text looked like a success when they were small: an app shell, a
+  challenge page, an empty response. They say so now, and a `<meta refresh>` page names
+  where it leads.
+- On pages without `<main>` or `<article>`, the site's header, sidebar and footer were
+  returned with the content.
+- Table captions were lost, with the units they often give. Terms and definitions ran
+  together, list text was separated from its bullet, and numbered lists ignored `start`
+  and `value`.
+- **Pages in older character sets were garbled.** Curly quotes and euro signs were lost
+  on pages labelled `iso-8859-1`, and some characters on `gb2312`, `shift_jis` and
+  `euc-kr` pages. Labels now mean what they mean to browsers, a byte order mark wins over
+  a label, and an XML declaration is read.
+- A DuckDuckGo result without a snippet was given the snippet of the next one.
+- Mojeek links with several parameters contained `&amp;` and did not work.
+- A direct answer from SearXNG was thrown away when there were no results with it.
+- A search engine that could not be asked is listed with the reason, not just
+  `TransportError`.
+- The password of a proxy could appear in an error message.
+
 ## [0.3.0] - 2026-12-30
 
 ### Security

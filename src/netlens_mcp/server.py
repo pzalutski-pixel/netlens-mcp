@@ -14,10 +14,15 @@ a CLI:
     python -m netlens_mcp.server outline https://example.com   # headings and sizes
 """
 
+import sys
+
+if __name__ == "__main__" and not getattr(sys.flags, "safe_path", sys.flags.isolated):
+    del sys.path[0]                    # the current folder; see __main__.py
+
 import asyncio
 import json
 import os
-import sys
+import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -151,13 +156,14 @@ TOOLS = [
             "(not a summary). Uses browser-like headers to get past common bot filters "
             "that block naive/robots-respecting clients (e.g. 403/202 to non-browser "
             "clients). Requests go straight to the target site; HTML is converted to "
-            "Markdown locally (no third-party proxy/reader). Content is found by "
-            "selecting the page's main content region and pruning navigation rails, "
-            "so surrounding chrome is left out without ever risking the article. "
-            "mode='article' (default) returns that region; mode='full' keeps the "
-            "whole page body; mode='raw' returns unconverted HTML. For a long page, "
-            "mode='outline' lists its headings and 'section' returns one of them. Plain "
-            "text, Markdown and JSON are returned as they are. Does NOT solve full "
+            "Markdown locally (no third-party proxy/reader). mode='article' (default) "
+            "returns the page's main content without navigation and blocks of links; a "
+            "note says when a sizeable amount of other text was left out. mode='full' "
+            "keeps the whole page body, blocks of links included, and leaves out only "
+            "hidden elements and ad slots; mode='raw' returns unconverted HTML. For a "
+            "long page, mode='outline' lists its headings and 'section' returns one of "
+            "them. Plain text, Markdown, JSON and XML such as feeds and sitemaps are "
+            "returned as they are. Does NOT solve full "
             "JS/Cloudflare challenge pages or CAPTCHAs. Private and local network "
             "addresses are refused unless the operator allowed them."
         ),
@@ -169,7 +175,7 @@ TOOLS = [
                     "type": "string",
                     "enum": ["article", "full", "raw", "outline"],
                     "description": (
-                        "article=main content only (default), full=whole body, "
+                        "article=main content only (default), full=whole body with every link, "
                         "raw=unconverted HTML, outline=heading structure with each "
                         "section's size, for deciding what to request"
                     ),
@@ -226,7 +232,9 @@ _NON_HTML_PREFIXES = {"image/": "an image", "video/": "a video", "audio/": "an a
                       "font/": "a font file"}
 _BINARY_SIGNATURES = {"%PDF-": "a PDF document", "PK\x03\x04": "a ZIP-based file",
                       "\x89PNG": "an image", "GIF8": "an image", "\xff\xd8\xff": "an image"}
-_MARKUP_TYPES = {"text/html", "application/xhtml+xml", "application/xml", "text/xml"}
+_HTML_TYPES = {"text/html", "application/xhtml+xml"}
+_XML_TYPES = {"application/xml", "text/xml"}
+_HTML_ROOTS = {"html", "head", "body", "div"}     # a whole page, or a piece of one
 
 # Types that are already readable text. An HTML parser would run their lines
 # together and drop anything in angle brackets.
@@ -251,7 +259,7 @@ def _non_html_kind(content_type: str, body: str) -> str | None:
     for prefix, label in _NON_HTML_PREFIXES.items():
         if ct.startswith(prefix):
             return label
-    if ct in _MARKUP_TYPES or ct == "text/plain":
+    if ct in _HTML_TYPES or ct in _XML_TYPES or ct == "text/plain":
         return None
     for sig, label in _BINARY_SIGNATURES.items():
         if body.startswith(sig):
@@ -259,14 +267,49 @@ def _non_html_kind(content_type: str, body: str) -> str | None:
     return None
 
 
+def _xml_root(body: str) -> str:
+    """Name of the outermost element, in lower case and without its namespace prefix."""
+    at = body.find("<")
+    while at >= 0:
+        if body.startswith("<!--", at):
+            end = body.find("-->", at)
+        elif body.startswith("<?", at):
+            end = body.find("?>", at)
+        elif body.startswith("<!", at):
+            end = body.find(">", at)
+            if "[" in body[at:end]:    # declarations of the document's own
+                end = body.find("]", end)
+        else:
+            name = re.match(r"<(?:[\w.-]+:)?([\w.-]+)", body[at:at + 200])
+            return name.group(1).lower() if name else ""
+        at = body.find("<", end) if end >= 0 else -1
+    return ""
+
+
+def _is_xml(content_type: str, body: str) -> bool:
+    """True for XML other than HTML: a feed, a sitemap, a data file. An HTML parser would
+    drop its titles and CDATA text and run the rest together."""
+    ct = _media_type(content_type)
+    declared = body[:200].lstrip().startswith("<?xml")
+    if ct in _XML_TYPES or ct.endswith("+xml") and ct not in _HTML_TYPES or declared and ct in ("", "text/html"):
+        return _xml_root(body) not in _HTML_ROOTS
+    return False
+
+
 def _is_plain_text(content_type: str, body: str) -> bool:
     """True for text that is meant to be read as it is rather than as markup."""
     ct = _media_type(content_type)
-    if ct in _MARKUP_TYPES:
+    if _is_xml(ct, body):
+        return True
+    if ct in _HTML_TYPES or ct in _XML_TYPES or ct.endswith("+xml"):
         return False
     if not ct:                         # undeclared: markup shows itself early
         return "<" not in body[:1024]
     return ct.startswith("text/") or ct in _TEXT_TYPES or ct.endswith(("+json", "+yaml"))
+
+
+def _as_text(notes: list[str]) -> str:
+    return "".join(f"_({note})_\n\n" for note in notes)
 
 
 def _cap(text: str, max_chars: int | None) -> str:
@@ -306,7 +349,7 @@ def web_search(arguments: dict, progress=_no_progress) -> str:
     # Direct answers, infoboxes and suggestions from SearXNG. A scraped results
     # page does not carry these, and they often answer outright.
     payload.update(found.get("extras") or {})
-    if not found["results"]:
+    if not found["results"] and not found["engine"]:
         payload["note"] = (
             "No results. engines_skipped says what each engine returned. An HTTP status, or a "
             "page with no parsable results, may mean the engine is limiting this client, has "
@@ -331,11 +374,15 @@ def web_fetch(arguments: dict, progress=_no_progress) -> str:
 
     url, status, html = res["url"], res.get("status"), res["html"]
     notes = []
-    if status is not None and status >= 400:
+    if status is not None and status != 200:
         notes.append(f"warning: HTTP {status}")
     if res.get("truncated"):
         notes.append(f"note: the response was larger than the size limit, so only its first "
                      f"{len(html):,} characters were read. NETLENS_MAX_BYTES sets the limit")
+
+    empty = not html.strip()
+    if empty:
+        notes.append(f"note: the response has no text in it ({len(html):,} characters)")
 
     if mode == "raw":
         comments = "".join(f"<!-- {n} -->\n" for n in [f"{url} (HTTP {status})", *notes])
@@ -347,23 +394,27 @@ def web_fetch(arguments: dict, progress=_no_progress) -> str:
     content_type = res.get("content_type", "")
     kind = _non_html_kind(content_type, html)
     if kind:
-        return (f"_Source: {url}_\n\n"
+        return (f"{_as_text(notes)}_Source: {url}_\n\n"
                 f"This URL returned {kind}, not an HTML page, so there is no text to "
                 f"extract. netlens reads HTML and plain text; fetch it with a tool that "
                 f"understands this format, or use mode='raw' to see the bytes.")
 
     if _is_plain_text(content_type, html):
         source, body = f"_Source: {url}_\n\n", html
-        has_headings = _media_type(content_type) in _MARKDOWN_TYPES
+        has_headings = _media_type(content_type) in _MARKDOWN_TYPES and not _is_xml(content_type, html)
     else:
         page = convert.page_to_markdown(html, url, mode="full" if mode == "full" else "article",
                                         links=arguments.get("links") or "inline")
         source, body, has_headings = "", page["markdown"], True
         # Surface a near-empty extraction rather than returning it as a success:
         # an agent cannot tell an empty result from a genuinely empty page.
-        if page["warning"]:
+        if page["warning"] and not empty:
             notes.append(f"note: {page['warning']}")
-    warn = "".join(f"_({n})_\n\n" for n in notes)
+        if page["refresh"]:
+            notes.append(f"note: this page sends browsers on to {page['refresh']}, which was not followed")
+        if page["left_out"]:
+            notes.append(f"note: {page['left_out']}")
+    warn = _as_text(notes)
 
     if mode == "outline":
         toc = convert.outline(body) if has_headings else ""
@@ -633,6 +684,8 @@ def _cli(argv: list[str]) -> int:
     except Exception as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
+    for answer in found.get("answers", []):
+        print(answer)
     for r in found["results"]:
         line = f"- {r['title']} -> {r['url']}"
         if r.get("snippet"):

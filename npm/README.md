@@ -30,7 +30,7 @@ browser-like headers — past `robots.txt` and naive bot blocks — and returns 
 This npm package bundles the full NetLens server (pure Python, no pip install and
 no network dependency after install). It:
 
-1. Checks that Python 3.10+ is installed
+1. Finds Python 3.10+ on `PATH`, never in the folder it is started from
 2. Launches the bundled MCP server over stdio
 
 Zero external Python dependencies — the server uses only the standard library.
@@ -40,9 +40,9 @@ Zero external Python dependencies — the server uses only the standard library.
 - **`web_search`** — search the web and get real result links (title/URL/snippet),
   not summaries. Selectable engine (DuckDuckGo → Mojeek → Bing, or SearXNG).
 - **`web_fetch`** — fetch any page as full, clean Markdown. Modes: `article`
-  (main content, default), `full` (whole body), `raw` (HTML), `outline` (headings
-  with sizes). `section` returns one part of a long page. Plain text, Markdown and
-  JSON are returned as they are.
+  (main content, default), `full` (whole body, every block of links included), `raw`
+  (HTML), `outline` (headings with sizes). `section` returns one part of a long page.
+  Plain text, Markdown, JSON and XML are returned as they are.
 
 ## Configuration
 

@@ -347,6 +347,114 @@ def test_text_is_returned_as_it_is(site, content_type):
     assert server.web_fetch({"url": site.url + "/t"}) == f"_Source: {site.url}/t_\n\n{body}"
 
 
+FEED = """<?xml version="1.0" encoding="UTF-8"?>
+<!-- made <by> hand --><!DOCTYPE rss [<!ENTITY x "<html>">]>
+<rss version="2.0"><channel><title>Feed</title>
+<item><title>First</title><link>https://e.example/1</link><description><![CDATA[<p>One</p>]]></description></item>
+</channel></rss>"""
+
+
+@pytest.mark.parametrize("content_type", ["application/rss+xml", "application/atom+xml; charset=utf-8", "text/xml",
+                                          "application/xml", "application/vnd.example+xml", "text/html", ""])
+def test_xml_that_is_not_html_is_returned_as_it_is(site, content_type):
+    """An HTML parser drops the titles and the CDATA text of a feed."""
+    site.pages["/feed"] = (200, {"Content-Type": content_type}, FEED.encode())
+    for mode in ("article", "full"):
+        assert server.web_fetch({"url": site.url + "/feed", "mode": mode}) == f"_Source: {site.url}/feed_\n\n{FEED}"
+    assert "no headings" in server.web_fetch({"url": site.url + "/feed", "mode": "outline"})
+
+
+def test_a_sitemap_without_a_declaration_is_returned_as_it_is(site):
+    body = b"<urlset><url><loc>https://e.example/1</loc><priority>1</priority></url></urlset>"
+    site.pages["/sitemap.xml"] = (200, {"Content-Type": "application/xml"}, body)
+    assert server.web_fetch({"url": site.url + "/sitemap.xml"}).endswith(body.decode())
+
+
+@pytest.mark.parametrize("content_type", ["application/xhtml+xml", "application/xml", "text/xml", "text/html", ""])
+def test_xhtml_is_converted(site, content_type):
+    body = ('<?xml version="1.0"?>\n<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Strict//EN" "x.dtd">\n'
+            '<html xmlns="http://www.w3.org/1999/xhtml"><head><title>T</title></head><body><h1>Hi</h1></body></html>')
+    site.pages["/x"] = (200, {"Content-Type": content_type}, body.encode())
+    assert server.web_fetch({"url": site.url + "/x"}) == f"# T\n\n_Source: {site.url}/x_\n\n# Hi"
+
+
+def test_a_piece_of_a_page_with_an_xml_declaration_is_converted(site):
+    site.pages["/x"] = (200, {}, b"<?xml version='1.0'?><div><h1>Hi</h1></div>")
+    assert server.web_fetch({"url": site.url + "/x"}).endswith("_\n\n# Hi")
+
+
+@pytest.mark.parametrize("body, root", [
+    ("<a/>", "a"), ("<x:Feed>", "feed"), ("", ""), ("no markup", ""), ("<!-- <a>", ""), ("<?xml", ""),
+    ("<!DOCTYPE a", ""), ("<!DOCTYPE a [", ""), ("< a>", ""), ("<!DOCTYPE HTML><HTML>", "html"),
+])
+def test_the_root_of_a_document(body, root):
+    assert server._xml_root(body) == root
+
+
+@pytest.mark.parametrize("shape", ["<!-- -->", "<?a?>", "<!a>", "<!a[", "<!--", "<?", "<!"])
+def test_finding_the_root_takes_time_in_proportion(shape):
+    start = time.perf_counter()
+    server._xml_root(shape * 200_000)
+    assert time.perf_counter() - start < 5
+
+
+# --- what a result says about itself ------------------------------------------------
+
+
+@pytest.mark.parametrize("status", [201, 202, 203, 206, 302, 404, 503])
+@pytest.mark.parametrize("mode", ["article", "raw", "outline"])
+def test_any_status_but_200_is_reported(site, status, mode):
+    site.pages["/s"] = (status, {}, b"<main><h1>Title</h1><p>Some text.</p></main>")
+    assert f"warning: HTTP {status}" in server.web_fetch({"url": site.url + "/s", "mode": mode})
+    site.pages["/ok"] = (200, {}, b"<main><h1>Title</h1><p>Some text.</p></main>")
+    assert "warning" not in server.web_fetch({"url": site.url + "/ok", "mode": mode})
+
+
+def test_the_status_is_reported_for_files_too(site):
+    site.pages["/f.pdf"] = (403, {"Content-Type": "application/pdf"}, b"%PDF-1.5")
+    out = server.web_fetch({"url": site.url + "/f.pdf"})
+    assert out.startswith("_(warning: HTTP 403)_") and "a PDF document" in out
+
+
+@pytest.mark.parametrize("content_type", ["text/html", "text/plain", "application/json", "application/xml", ""])
+@pytest.mark.parametrize("mode", ["article", "full", "raw", "outline"])
+def test_an_empty_response_says_so_once(site, content_type, mode):
+    site.pages["/e"] = (200, {"Content-Type": content_type}, b" \n")
+    out = server.web_fetch({"url": site.url + "/e", "mode": mode})
+    assert out.count("the response has no text in it (2 characters)") == 1
+    assert "No readable text" not in out
+
+
+def test_a_small_page_without_text_says_so(site):
+    """The challenge pages and app shells that get in the way are often this small."""
+    body = b"<html><head><script>" + b"x" * 1000 + b"</script></head><body></body></html>"
+    site.pages["/c"] = (202, {}, body)
+    out = server.web_fetch({"url": site.url + "/c"})
+    assert "warning: HTTP 202" in out
+    assert f"No readable text was found in {len(body):,} characters of HTML" in out
+
+
+def test_a_refresh_names_its_target_and_is_not_followed(site):
+    site.pages["/r"] = (200, {}, b"<meta http-equiv='refresh' content='0; url=/en/'>")
+    out = server.web_fetch({"url": site.url + "/r"})
+    assert f"this page sends browsers on to {site.url}/en/, which was not followed" in out
+    assert site.paths == ["/r"]
+
+
+def test_what_article_mode_left_out_is_mentioned(site):
+    links = "".join(f"<li><a href='/{i}'>A recommended title, number {i}</a>" for i in range(20))
+    site.pages["/a"] = (200, {}, f"<main><p>{'Some prose here. ' * 100}</p><ul>{links}</ul></main>".encode())
+    out = server.web_fetch({"url": site.url + "/a"})
+    assert "_(note: 590 characters of text in blocks of links on this page were left out; mode='full'" in out
+    full = server.web_fetch({"url": site.url + "/a", "mode": "full"})
+    assert "note:" not in full and "number 19" in full
+
+
+def test_the_tool_description_matches_full_mode():
+    description = next(t["description"] for t in server.TOOLS if t["name"] == "web_fetch")
+    assert "blocks of links included" in description and "hidden elements and ad slots" in description
+
+
 def test_outline_and_section_work_on_raw_markdown(site):
     md = b"# Tool\n\nIntro\n\n## Install\n\n```\n# comment\n```\n\n## Use\n\nRun"
     site.pages["/README.md"] = (200, {"Content-Type": "text/plain"}, md)
@@ -376,6 +484,16 @@ async def test_a_refused_address_is_an_error_result(internal):
     assert r["isError"] is True
     text = r["content"][0]["text"]
     assert "NETLENS_ALLOW_PRIVATE_HOSTS" in text and "INTERNAL" not in text
+
+
+def test_a_direct_answer_is_not_reported_as_no_results(internal, monkeypatch, capsys):
+    monkeypatch.setenv("NETLENS_SEARXNG_URL", internal.url)
+    internal.pages["/search"] = (200, {"Content-Type": "application/json"},
+                                 b'{"results": [], "answers": [{"answer": "2+2 = 4"}]}')
+    payload = json.loads(server.web_search({"query": "2+2"}))
+    assert payload == {"query": "2+2", "engine": "searxng", "results": [], "answers": ["2+2 = 4"]}
+    assert server._cli(["search", "2+2"]) == 0
+    assert capsys.readouterr().out == "2+2 = 4\n"
 
 
 def test_searxng_is_suggested_only_when_it_is_not_in_use(monkeypatch):

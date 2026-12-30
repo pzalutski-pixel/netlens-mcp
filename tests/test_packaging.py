@@ -43,5 +43,26 @@ def test_every_setting_is_documented():
 
 
 @needs_repo
+def test_only_the_jobs_that_publish_can_publish():
+    """A job that installs development tools must not hold a token that can release."""
+    head, jobs = _read(".github/workflows/release.yml").split("\njobs:\n")
+    assert re.search(r"^permissions:\n  contents: read\n$", head + "\n", re.M) and "write" not in head
+    parts = re.split(r"^  ([a-z-]+):\n", jobs, flags=re.M)[1:]
+    jobs = dict(zip(parts[::2], parts[1::2]))
+    writes = {name: set(re.findall(r"^      ([a-z-]+): write", text, re.M)) for name, text in jobs.items()}
+    assert {name: w for name, w in writes.items() if w} == {
+        "publish-pypi": {"id-token"}, "publish-npm": {"id-token"}, "publish-mcp-registry": {"id-token"},
+        "github-release": {"contents"}}
+    assert not [name for name, w in writes.items() if w and "pip install" in jobs[name]]
+
+
+@needs_repo
+@pytest.mark.parametrize("name", ["release.yml", "publish-mcp-registry.yml"])
+def test_a_failed_download_fails_the_workflow(name):
+    downloads = re.findall(r"curl .*", _read(f".github/workflows/{name}"))
+    assert downloads and all(" -fsSL --retry " in line and "| tar" not in line for line in downloads)
+
+
+@needs_repo
 def test_the_registry_accepts_the_description():
     assert len(json.loads(_read("server.json"))["description"]) <= 100
