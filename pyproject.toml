@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "netlens-mcp"
-version = "0.2.3"
+version = "0.3.0"
 description = "Zero-dependency MCP server for unobstructed web reading: direct browser-header fetch past robots.txt/bot blocks, full-page HTML->Markdown with ad/boilerplate stripping, plus web search"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -39,6 +39,10 @@ dev = [
     "pytest-asyncio>=0.23.0",
     "ruff>=0.7.0",
 ]
+
+# Hatch puts every tracked file in the source package unless told what belongs.
+[tool.hatch.build.targets.sdist]
+only-include = ["src", "tests", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -1,6 +1,13 @@
 """Tests for the MCP request router / JSON-RPC handling (spec conformance)."""
 
+import asyncio
 import json
+import os
+import subprocess
+import sys
+import time
+
+import pytest
 
 from netlens_mcp import server
 
@@ -113,7 +120,7 @@ async def test_pdf_returns_explanation_not_binary(monkeypatch):
 async def test_no_results_reports_what_each_engine_did(monkeypatch):
     monkeypatch.setattr(server.search, "search_detailed", lambda q, limit, engine, *a, **k: {
         "results": [], "engine": None,
-        "attempts": [{"engine": "bing", "outcome": "served a full page with no parsable results"}], "extras": {}})
+        "attempts": [{"engine": "bing", "outcome": "HTTP 200, 5,000 characters, no parsable results"}], "extras": {}})
     r = await server.handle_request({"jsonrpc": "2.0", "id": 21, "method": "tools/call",
                                      "params": {"name": "web_search", "arguments": {"query": "x"}}})
     payload = json.loads(r["result"]["content"][0]["text"])
@@ -138,19 +145,17 @@ async def test_throttled_engine_is_visible_even_when_search_succeeds(monkeypatch
 
 async def test_requests_are_handled_concurrently(monkeypatch):
     """A slow fetch must not block other calls behind it."""
-    import asyncio as _a
-
     async def slow(name, arguments, progress=None):
-        await _a.sleep(0.3)
+        await asyncio.sleep(0.3)
         return server.tool_result("slow done")
 
     monkeypatch.setattr(server, "handle_tool_call", slow)
-    t0 = _a.get_event_loop().time()
+    t0 = asyncio.get_event_loop().time()
     calls = [server.handle_request({"jsonrpc": "2.0", "id": i, "method": "tools/call",
                                     "params": {"name": "web_fetch", "arguments": {"url": "e.com"}}})
              for i in range(5)]
-    await _a.gather(*calls)
-    assert _a.get_event_loop().time() - t0 < 1.0, "requests serialised instead of overlapping"
+    await asyncio.gather(*calls)
+    assert asyncio.get_event_loop().time() - t0 < 1.0, "requests serialised instead of overlapping"
 
 
 async def test_progress_only_sent_when_client_asks(monkeypatch):
@@ -178,40 +183,229 @@ async def test_progress_only_sent_when_client_asks(monkeypatch):
 
 async def test_request_timeout_is_bounded(monkeypatch):
     """A target that never answers must not hold the request forever."""
-    import asyncio as _a
-    monkeypatch.setenv("NETLENS_REQUEST_TIMEOUT", "5")   # floor is 5
-    written = []
-    monkeypatch.setattr(server, "write_message", lambda m: written.append(m))
-
     async def never(msg):
-        await _a.sleep(60)
+        await asyncio.sleep(60)
 
     monkeypatch.setattr(server, "handle_request", never)
     monkeypatch.setattr(server, "_request_timeout", lambda: 0.05)
-    await server._dispatch({"jsonrpc": "2.0", "id": 40, "method": "tools/call"}, _a.Lock())
-    assert written and written[0]["error"]["code"] == -32603
-    assert "Timed out" in written[0]["error"]["message"]
+    answer = await server._answer({"jsonrpc": "2.0", "id": 40, "method": "tools/call"})
+    assert answer["error"]["code"] == -32603
+    assert "Timed out" in answer["error"]["message"]
 
 
-async def test_cancelled_request_gets_no_response(monkeypatch):
+@pytest.fixture
+def written(monkeypatch):
+    messages = []
+    monkeypatch.setattr(server, "write_message", messages.append)
+    return messages
+
+
+def _line(msg) -> bytes:
+    return json.dumps(msg).encode() + b"\n"
+
+
+async def test_cancelled_request_gets_no_response(monkeypatch, written):
     """The spec forbids answering a request the client cancelled."""
-    import asyncio as _a
-    written = []
-    monkeypatch.setattr(server, "write_message", lambda m: written.append(m))
-
     async def slow(msg):
-        await _a.sleep(5)
-        return {"jsonrpc": "2.0", "id": 50, "result": {}}
+        if msg["method"] == "tools/call":
+            await asyncio.sleep(5)
+        return None
 
     monkeypatch.setattr(server, "handle_request", slow)
-    task = _a.create_task(server._dispatch({"jsonrpc": "2.0", "id": 50, "method": "tools/call"}, _a.Lock()))
-    await _a.sleep(0.05)
-    task.cancel()
-    try:
-        await task
-    except _a.CancelledError:
-        pass
-    assert written == [], "a cancelled request must produce no response"
+    session = server._Session()
+    session.receive(_line({"jsonrpc": "2.0", "id": 50, "method": "tools/call"}))
+    await asyncio.sleep(0.02)
+    session.receive(_line({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 50}}))
+    await asyncio.wait_for(session.finish(), 1)
+    assert written == [] and session.inflight == {}
+
+
+# --- messages that are not proper requests -------------------------------------
+
+
+@pytest.mark.parametrize("line, code", [
+    (b"not json", -32700),
+    (b"\xff\xfe", -32700),
+    pytest.param(b"[" * 100_000, -32700, id="nested without end"),
+    (b"1", -32600),
+    (b"null", -32600),
+    (b'"ping"', -32600),
+    (b"[]", -32600),
+    (b'{"jsonrpc": "2.0", "id": 1}', -32600),
+    (b'{"jsonrpc": "2.0", "id": 1, "method": 5}', -32600),
+    (b'{"jsonrpc": "2.0", "id": [1], "method": "ping"}', -32600),
+    (b'{"jsonrpc": "2.0", "id": {}, "method": "ping"}', -32600),
+    (b'{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": [1]}', -32602),
+    (b'{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": ["x"]}}', -32602),
+    (b'{"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "web_fetch", "arguments": [1]}}',
+     -32602),
+])
+async def test_malformed_messages_are_answered_with_an_error(written, line, code):
+    session = server._Session()
+    session.receive(line)
+    await session.finish()
+    assert [m["error"]["code"] for m in written] == [code]
+
+
+@pytest.mark.parametrize("line", [
+    b'{"jsonrpc": "2.0", "method": "notifications/cancelled"}',
+    b'{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": [1]}',
+    b'{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": [1]}}',
+    b'{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": "unknown"}}',
+    b'{"jsonrpc": "2.0", "id": 7, "result": {}}',
+])
+async def test_messages_that_need_no_answer_get_none(written, line):
+    session = server._Session()
+    session.receive(line)
+    await session.finish()
+    assert written == []
+
+
+async def test_a_batch_is_answered_as_one_array(written):
+    """Revision 2025-03-26, which this server offers, requires accepting batches."""
+    session = server._Session()
+    session.receive(_line([
+        {"jsonrpc": "2.0", "id": "a", "method": "ping"},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        1,
+        {"jsonrpc": "2.0", "id": "b", "method": "nope"},
+    ]))
+    session.receive(_line([{"jsonrpc": "2.0", "method": "notifications/initialized"}]))
+    await session.finish()
+    assert len(written) == 1, "a batch of notifications alone gets no answer"
+    ping, invalid, unknown = written[0]
+    assert (ping["id"], ping["result"]) == ("a", {})
+    assert invalid["error"]["code"] == -32600
+    assert (unknown["id"], unknown["error"]["code"]) == ("b", -32601)
+
+
+def test_slow_fetches_do_not_hold_up_other_messages(site, tmp_path):
+    """Two workers, four slow pages: everything after them must still be read."""
+    site.pages["/slow"] = lambda handler: time.sleep(1.5)
+    boot = ("import asyncio, concurrent.futures as f\nfrom netlens_mcp import server\n"
+            "async def run():\n"
+            "    asyncio.get_running_loop().set_default_executor(f.ThreadPoolExecutor(2))\n"
+            "    await server.main()\n"
+            "asyncio.run(run())")
+    src = os.path.dirname(os.path.dirname(server.__file__))
+    # The server is killed with fetches under way, so its temporary files go here.
+    env = {**os.environ, "PYTHONPATH": src, **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(tmp_path))}
+    with subprocess.Popen([sys.executable, "-c", boot], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env=env) as proc:
+        def send(msg):
+            proc.stdin.write(_line({"jsonrpc": "2.0", **msg}))
+            proc.stdin.flush()
+
+        send({"id": "ready", "method": "ping"})
+        proc.stdout.readline()
+        start = time.monotonic()
+        for i in range(4):
+            send({"id": i, "method": "tools/call",
+                  "params": {"name": "web_fetch", "arguments": {"url": f"{site.url}/slow?{i}"}}})
+        send({"id": "ping", "method": "ping"})
+        first = json.loads(proc.stdout.readline())
+        waited = time.monotonic() - start
+        proc.kill()
+    assert first["id"] == "ping" and waited < 1
+
+
+# --- arguments -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("tool, arguments, message", [
+    ("web_fetch", {"url": "e.com", "mode": "summary"}, "'mode' must be one of article, full, raw, outline"),
+    ("web_fetch", {"url": "e.com", "links": "all"}, "'links' must be one of inline, none"),
+    ("web_fetch", {"url": 5}, "'url' must be a string"),
+    ("web_fetch", {}, "web_fetch requires 'url'"),
+    ("web_search", {"query": "q", "engine": "gogle"}, "searxng; got 'gogle'"),
+    ("web_search", {"query": "q", "time_range": "hour"}, "'time_range' must be one of"),
+])
+async def test_arguments_are_checked_against_the_schema(tool, arguments, message):
+    r = await server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                     "params": {"name": tool, "arguments": arguments}})
+    assert r["error"]["code"] == -32602 and message in r["error"]["message"]
+
+
+# --- what web_fetch returns -----------------------------------------------------
+
+
+def test_links_resolve_against_the_address_after_a_redirect(site):
+    site.redirect("/start", "/deep/dir/page")
+    site.pages["/deep/dir/page"] = (200, {}, b"<main><p>See <a href='next'>next</a></p></main>")
+    out = server.web_fetch({"url": site.url + "/start"})
+    assert f"[next]({site.url}/deep/dir/next)" in out
+    assert f"_Source: {site.url}/deep/dir/page_" in out
+
+
+@pytest.mark.parametrize("content_type", ["text/plain; charset=utf-8", "text/markdown", "text/csv", "text/css",
+                                          "application/json", "application/problem+json", ""])
+def test_text_is_returned_as_it_is(site, content_type):
+    body = "line one\n\n  indented |Vec[T]| *x*\n\tlast"
+    if content_type:
+        body += "\nif a < b and c > d: pass"
+    site.pages["/t"] = (200, {"Content-Type": content_type}, body.encode())
+    assert server.web_fetch({"url": site.url + "/t"}) == f"_Source: {site.url}/t_\n\n{body}"
+
+
+def test_outline_and_section_work_on_raw_markdown(site):
+    md = b"# Tool\n\nIntro\n\n## Install\n\n```\n# comment\n```\n\n## Use\n\nRun"
+    site.pages["/README.md"] = (200, {"Content-Type": "text/plain"}, md)
+    outline = server.web_fetch({"url": site.url + "/README.md", "mode": "outline"})
+    assert "Install" in outline and "Use" in outline and "comment" not in outline
+    section = server.web_fetch({"url": site.url + "/README.md", "section": "install"})
+    assert section == "## Install\n\n```\n# comment\n```"
+
+
+def test_data_files_have_no_headings(site):
+    site.pages["/d.csv"] = (200, {"Content-Type": "text/csv"}, b"# id,name\n1,x")
+    assert "no headings" in server.web_fetch({"url": site.url + "/d.csv", "mode": "outline"})
+
+
+@pytest.mark.parametrize("mode", ["article", "full", "raw", "outline"])
+def test_a_page_cut_at_the_size_limit_says_so(site, monkeypatch, mode):
+    monkeypatch.setenv("NETLENS_MAX_BYTES", "2000")
+    site.pages["/big"] = (200, {}, b"<main><h1>Top</h1><p>" + b"word " * 5000)
+    out = server.web_fetch({"url": site.url + "/big", "mode": mode})
+    assert "only its first 2,000 characters were read" in out
+    site.pages["/small"] = (200, {}, b"<main><h1>Top</h1><p>word")
+    assert "were read" not in server.web_fetch({"url": site.url + "/small", "mode": mode})
+
+
+async def test_a_refused_address_is_an_error_result(internal):
+    r = await server.handle_tool_call("web_fetch", {"url": internal.url + "/secret"})
+    assert r["isError"] is True
+    text = r["content"][0]["text"]
+    assert "NETLENS_ALLOW_PRIVATE_HOSTS" in text and "INTERNAL" not in text
+
+
+def test_searxng_is_suggested_only_when_it_is_not_in_use(monkeypatch):
+    monkeypatch.setattr(server.search, "search_detailed", lambda *a: {
+        "results": [], "engine": None, "attempts": [], "extras": {}})
+    assert "NETLENS_SEARXNG_URL" in json.loads(server.web_search({"query": "q"}))["note"]
+    monkeypatch.setenv("NETLENS_SEARXNG_URL", "http://searx.example")
+    assert "SEARXNG" not in json.loads(server.web_search({"query": "q"}))["note"].upper()
+
+
+# --- command line ----------------------------------------------------------------
+
+
+def test_the_command_line_runs_the_same_code_as_the_tools(site, capsys):
+    site.pages["/f.pdf"] = (200, {"Content-Type": "application/pdf"}, b"%PDF-1.5 junk")
+    site.pages["/p"] = (404, {}, b"<main><h1>Gone</h1></main>")
+    assert server._cli(["fetch", site.url + "/f.pdf"]) == 0
+    assert "a PDF document" in capsys.readouterr().out
+    assert server._cli(["outline", site.url + "/p"]) == 0
+    out = capsys.readouterr().out
+    assert "HTTP 404" in out and "- Gone" in out
+
+
+def test_the_command_line_reports_failures(internal, capsys):
+    assert server._cli(["fetch", internal.url]) == 1
+    assert "error: Refused to fetch" in capsys.readouterr().err
+    assert server._cli([]) == server._cli(["fetch"]) == server._cli(["delete", "x"]) == 2
+
+
+# --- search arguments --------------------------------------------------------------
 
 
 async def test_web_search_passes_engine_through(monkeypatch):

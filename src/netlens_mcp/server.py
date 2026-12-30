@@ -4,18 +4,21 @@ Searches the web and fetches any URL directly with browser-like headers (to get
 past naive bot filters), returning FULL page content as clean Markdown — not a
 summary. Conversion happens locally; no third-party proxy or reader. Speaks
 JSON-RPC 2.0 over stdio per the MCP spec (2025-06-18), zero-dependency (stdlib
-only). Also runnable as a CLI:
+only). Only public internet addresses are fetched; see guard.py. Also runnable as
+a CLI:
 
     python -m netlens_mcp.server search  "http caching best practices"
     python -m netlens_mcp.server fetch   https://example.com/article
     python -m netlens_mcp.server full    https://example.com   # whole body, keep chrome
     python -m netlens_mcp.server raw     https://example.com   # unconverted HTML
+    python -m netlens_mcp.server outline https://example.com   # headings and sizes
 """
 
 import asyncio
 import json
 import os
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from netlens_mcp import __version__, convert, fetcher, search
@@ -29,7 +32,8 @@ SERVER_INSTRUCTIONS = (
     "Read web pages that Anthropic's native tools can't: this fetches URLs directly "
     "with browser-like headers (past robots.txt and naive bot blocks) and returns the "
     "FULL page as clean Markdown, not a summary. Use web_search to find pages, then "
-    "web_fetch to read them. It does not solve JS/Cloudflare challenge pages or CAPTCHAs."
+    "web_fetch to read them. It does not solve JS/Cloudflare challenge pages or CAPTCHAs, "
+    "and it refuses private and local network addresses unless the operator allowed them."
 )
 
 # ---------------------------------------------------------------------------
@@ -37,7 +41,7 @@ SERVER_INSTRUCTIONS = (
 # ---------------------------------------------------------------------------
 
 
-def write_message(data: dict) -> None:
+def write_message(data: dict | list) -> None:
     # json.dumps escapes embedded newlines and non-ASCII, so the serialized line
     # is a single newline-delimited MCP message per the stdio transport rules.
     sys.stdout.buffer.write((json.dumps(data) + "\n").encode("utf-8"))
@@ -110,7 +114,7 @@ TOOLS = [
                 },
                 "engine": {
                     "type": "string",
-                    "enum": ["auto", "duckduckgo", "bing", "mojeek", "searxng"],
+                    "enum": list(search.ENGINE_NAMES),
                     "description": (
                         "Search backend. 'auto' (default) tries SearXNG first when configured, "
                         "then DuckDuckGo, Mojeek, Bing. 'searxng' needs NETLENS_SEARXNG_URL."
@@ -151,8 +155,11 @@ TOOLS = [
             "selecting the page's main content region and pruning navigation rails, "
             "so surrounding chrome is left out without ever risking the article. "
             "mode='article' (default) returns that region; mode='full' keeps the "
-            "whole page body; mode='raw' returns unconverted HTML. Does NOT solve "
-            "full JS/Cloudflare challenge pages or CAPTCHAs."
+            "whole page body; mode='raw' returns unconverted HTML. For a long page, "
+            "mode='outline' lists its headings and 'section' returns one of them. Plain "
+            "text, Markdown and JSON are returned as they are. Does NOT solve full "
+            "JS/Cloudflare challenge pages or CAPTCHAs. Private and local network "
+            "addresses are refused unless the operator allowed them."
         ),
         "inputSchema": {
             "type": "object",
@@ -194,18 +201,17 @@ TOOLS = [
     },
 ]
 
-KNOWN_TOOLS = {t["name"] for t in TOOLS}
-REQUIRED_ARGS = {t["name"]: t["inputSchema"].get("required", []) for t in TOOLS}
+SCHEMAS = {t["name"]: t["inputSchema"] for t in TOOLS}
 
 
 # ---------------------------------------------------------------------------
-# Tool dispatch (blocking I/O runs in a thread to keep the loop responsive)
+# Reading a response
 # ---------------------------------------------------------------------------
 
 
-# Content types that carry no extractable HTML text. Matched on the type the
-# server declared; the leading-bytes check is a fallback for servers that send
-# no Content-Type at all.
+# Content types that carry no extractable text. Matched on the type the server
+# declared; the leading-bytes check is a fallback for servers that send no
+# Content-Type at all.
 _NON_HTML_TYPES = {
     "application/pdf": "a PDF document",
     "application/zip": "a ZIP archive",
@@ -220,22 +226,47 @@ _NON_HTML_PREFIXES = {"image/": "an image", "video/": "a video", "audio/": "an a
                       "font/": "a font file"}
 _BINARY_SIGNATURES = {"%PDF-": "a PDF document", "PK\x03\x04": "a ZIP-based file",
                       "\x89PNG": "an image", "GIF8": "an image", "\xff\xd8\xff": "an image"}
+_MARKUP_TYPES = {"text/html", "application/xhtml+xml", "application/xml", "text/xml"}
+
+# Types that are already readable text. An HTML parser would run their lines
+# together and drop anything in angle brackets.
+_TEXT_TYPES = {
+    "application/json", "application/ld+json", "application/x-ndjson", "application/yaml",
+    "application/x-yaml", "application/toml", "application/javascript", "application/x-javascript",
+    "application/x-sh", "application/sql",
+}
+# Text that may be Markdown. Raw files are usually served as text/plain.
+_MARKDOWN_TYPES = {"text/markdown", "text/x-markdown", "text/plain", ""}
+
+
+def _media_type(content_type: str) -> str:
+    return (content_type or "").split(";")[0].strip().lower()
 
 
 def _non_html_kind(content_type: str, body: str) -> str | None:
-    """Describe the payload if it isn't HTML, else None."""
-    ct = (content_type or "").split(";")[0].strip().lower()
+    """Describe the payload if it is a format with no text to read, else None."""
+    ct = _media_type(content_type)
     if ct in _NON_HTML_TYPES:
         return _NON_HTML_TYPES[ct]
     for prefix, label in _NON_HTML_PREFIXES.items():
         if ct.startswith(prefix):
             return label
-    if ct in ("text/html", "application/xhtml+xml", "text/plain", "application/xml", "text/xml"):
+    if ct in _MARKUP_TYPES or ct == "text/plain":
         return None
     for sig, label in _BINARY_SIGNATURES.items():
         if body.startswith(sig):
             return label
     return None
+
+
+def _is_plain_text(content_type: str, body: str) -> bool:
+    """True for text that is meant to be read as it is rather than as markup."""
+    ct = _media_type(content_type)
+    if ct in _MARKUP_TYPES:
+        return False
+    if not ct:                         # undeclared: markup shows itself early
+        return "<" not in body[:1024]
+    return ct.startswith("text/") or ct in _TEXT_TYPES or ct.endswith(("+json", "+yaml"))
 
 
 def _cap(text: str, max_chars: int | None) -> str:
@@ -244,117 +275,143 @@ def _cap(text: str, max_chars: int | None) -> str:
     return text
 
 
-async def handle_tool_call(name: str, arguments: dict, progress=None) -> dict:
-    """Run a tool. Execution failures are returned as isError results (per spec);
-    an unknown tool name is handled as a protocol error by the router instead.
+# ---------------------------------------------------------------------------
+# Tools. Each takes its arguments and a `progress(done, total, message)` callback,
+# blocks until it is done, and returns the result text. The command line runs the
+# same functions.
+# ---------------------------------------------------------------------------
 
-    `progress`, when the client asked for it, is called with (done, total, message).
+
+def _no_progress(done, total, message=""):
+    pass
+
+
+def web_search(arguments: dict, progress=_no_progress) -> str:
+    limit = arguments.get("limit")
+    found = search.search_detailed(
+        arguments["query"],
+        int(limit) if limit else None,
+        arguments.get("engine"),
+        int(arguments.get("page") or 1),
+        arguments.get("time_range"),
+        arguments.get("categories"),
+    )
+    # Always report which engine answered and what happened to the ones tried
+    # before it. Falling through to another engine is a decision the caller should
+    # see rather than one made silently on their behalf.
+    payload = {"query": arguments["query"], "engine": found["engine"], "results": found["results"]}
+    skipped = [a for a in found["attempts"] if a["outcome"] != "ok"]
+    if skipped:
+        payload["engines_skipped"] = skipped
+    # Direct answers, infoboxes and suggestions from SearXNG. A scraped results
+    # page does not carry these, and they often answer outright.
+    payload.update(found.get("extras") or {})
+    if not found["results"]:
+        payload["note"] = (
+            "No results. engines_skipped says what each engine returned. An HTTP status, or a "
+            "page with no parsable results, may mean the engine is limiting this client, has "
+            "changed its markup, or found nothing; the response alone does not tell which. "
+            "Rewording the query, retrying later or pinning a backend with the 'engine' "
+            "argument may help."
+        )
+        if not os.environ.get("NETLENS_SEARXNG_URL"):
+            payload["note"] += " A SearXNG instance (NETLENS_SEARXNG_URL) avoids scraping altogether."
+    return json.dumps(payload, indent=2)
+
+
+def web_fetch(arguments: dict, progress=_no_progress) -> str:
+    mode = arguments.get("mode") or "article"
+    section = arguments.get("section")
+    max_chars = arguments.get("max_chars")
+    max_chars = int(max_chars) if max_chars else None
+
+    progress(2, 3, f"fetching {arguments['url']}")
+    res = fetcher.fetch(arguments["url"])
+    progress(3, 3, "converting")
+
+    url, status, html = res["url"], res.get("status"), res["html"]
+    notes = []
+    if status is not None and status >= 400:
+        notes.append(f"warning: HTTP {status}")
+    if res.get("truncated"):
+        notes.append(f"note: the response was larger than the size limit, so only its first "
+                     f"{len(html):,} characters were read. NETLENS_MAX_BYTES sets the limit")
+
+    if mode == "raw":
+        comments = "".join(f"<!-- {n} -->\n" for n in [f"{url} (HTTP {status})", *notes])
+        return _cap(comments + html, max_chars)
+
+    # Running a PDF, image or archive through an HTML parser emits binary noise
+    # that looks like a result. Decided from the Content-Type the server sent, not
+    # from the URL's extension.
+    content_type = res.get("content_type", "")
+    kind = _non_html_kind(content_type, html)
+    if kind:
+        return (f"_Source: {url}_\n\n"
+                f"This URL returned {kind}, not an HTML page, so there is no text to "
+                f"extract. netlens reads HTML and plain text; fetch it with a tool that "
+                f"understands this format, or use mode='raw' to see the bytes.")
+
+    if _is_plain_text(content_type, html):
+        source, body = f"_Source: {url}_\n\n", html
+        has_headings = _media_type(content_type) in _MARKDOWN_TYPES
+    else:
+        page = convert.page_to_markdown(html, url, mode="full" if mode == "full" else "article",
+                                        links=arguments.get("links") or "inline")
+        source, body, has_headings = "", page["markdown"], True
+        # Surface a near-empty extraction rather than returning it as a success:
+        # an agent cannot tell an empty result from a genuinely empty page.
+        if page["warning"]:
+            notes.append(f"note: {page['warning']}")
+    warn = "".join(f"_({n})_\n\n" for n in notes)
+
+    if mode == "outline":
+        toc = convert.outline(body) if has_headings else ""
+        if not toc:
+            return (warn + f"_Source: {url}_\n\nThis page has no headings to outline "
+                    f"({len(body):,} characters total). Fetch it without mode='outline' to read it.")
+        return _cap(warn + f"# Outline of {url}\n\n{toc}\n\n_Total {len(body):,} characters. "
+                    f"Request one part with the 'section' argument._", max_chars)
+
+    if section:
+        found = convert.select_section(body, section) if has_headings else None
+        if found is None:
+            available = (convert.outline(body) if has_headings else "") or "(no headings)"
+            return warn + f"No section matching {section!r}. Available:\n\n{available}"
+        return _cap(warn + found, max_chars)
+
+    return _cap(warn + source + body, max_chars)
+
+
+_HANDLERS = {"web_search": web_search, "web_fetch": web_fetch}
+
+
+async def handle_tool_call(name: str, arguments: dict, progress=None) -> dict:
+    """Run a tool on a worker thread, so the loop keeps answering meanwhile.
+
+    Execution failures are returned as isError results (per spec); an unknown tool
+    name is handled as a protocol error by the router instead. `progress`, when the
+    client asked for it, is called with (done, total, message).
     """
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
+    running = True
+
+    def report(done, total, message=""):
+        # Called on the worker thread, sent from the loop so messages cannot
+        # interleave. Nothing may be sent once the request has ended, and a worker
+        # can outlive a request that was cancelled or timed out.
+        loop.call_soon_threadsafe(lambda: progress(done, total, message) if running else None)
+
     if progress:
         progress(1, 3, f"starting {name}")
     try:
-        if name == "web_search":
-            query = arguments["query"]
-            limit = arguments.get("limit")
-            limit = int(limit) if limit else None
-            engine = arguments.get("engine")
-            page = int(arguments.get("page") or 1)
-            time_range = arguments.get("time_range")
-            categories = arguments.get("categories")
-            found = await loop.run_in_executor(
-                None, lambda: search.search_detailed(
-                    query, limit, engine, page, time_range, categories))
-            # Always report which engine answered and what happened to the ones
-            # tried before it. Falling through to another engine is a decision the
-            # caller should see rather than one made silently on their behalf.
-            payload = {
-                "query": query,
-                "engine": found["engine"],
-                "results": found["results"],
-            }
-            skipped = [a for a in found["attempts"] if a["outcome"] != "ok"]
-            if skipped:
-                payload["engines_skipped"] = skipped
-            # Direct answers, infoboxes and suggestions from SearXNG. A scraped
-            # results page does not carry these, and they often answer outright.
-            payload.update(found.get("extras") or {})
-            if not found["results"]:
-                payload["note"] = (
-                    "No results. An engine reporting an HTTP status or a full page with "
-                    "no parsable results may be limiting this client or may have changed "
-                    "its markup — that cannot be determined from the response. Pin a "
-                    "specific backend with the 'engine' argument, or configure SearXNG."
-                )
-            return tool_result(json.dumps(payload, indent=2))
-
-        if name == "web_fetch":
-            url = arguments["url"]
-            mode = arguments.get("mode", "article")
-            section = arguments.get("section")
-            max_chars = arguments.get("max_chars")
-            max_chars = int(max_chars) if max_chars else None
-
-            links = arguments.get("links", "inline")
-
-            if progress:
-                progress(2, 3, f"fetching {url}")
-            res = await loop.run_in_executor(None, lambda: fetcher.fetch(url))
-            if progress:
-                progress(3, 3, "converting")
-            status = res.get("status")
-            warn = "" if (status is None or status < 400) else f"_(warning: HTTP {status})_\n\n"
-
-            if mode == "raw":
-                body = f"<!-- {res['url']} (HTTP {status}) -->\n" + res["html"]
-                return tool_result(_cap(body, max_chars))
-
-            # Running a PDF, image or archive through an HTML parser emits binary
-            # noise that looks like a result. Decided from the Content-Type the
-            # server sent, not from the URL's extension.
-            kind = _non_html_kind(res.get("content_type", ""), res["html"])
-            if kind:
-                return tool_result(
-                    f"_Source: {res['url']}_\n\n"
-                    f"This URL returned {kind}, not an HTML page, so there is no text to "
-                    f"extract. netlens reads HTML; fetch it with a tool that understands "
-                    f"this format, or use mode='raw' to see the bytes."
-                )
-
-            render_mode = "article" if mode == "outline" else mode
-            page = convert.page_to_markdown(res["html"], res["url"], mode=render_mode, links=links)
-            # Surface a near-empty extraction rather than returning it as a success:
-            # an agent cannot tell an empty result from a genuinely empty page.
-            if page["warning"]:
-                warn += f"_(note: {page['warning']})_\n\n"
-
-            if mode == "outline":
-                toc = convert.outline(page["markdown"])
-                if not toc:
-                    return tool_result(
-                        warn + f"_Source: {res['url']}_\n\nThis page has no headings to "
-                        f"outline ({len(page['markdown']):,} characters total). Fetch it "
-                        f"without mode='outline' to read it.")
-                return tool_result(_cap(
-                    warn + f"# Outline of {res['url']}\n\n{toc}\n\n"
-                    f"_Total {len(page['markdown']):,} characters. Request one part with "
-                    f"the 'section' argument._", max_chars))
-
-            if section:
-                body = convert.select_section(page["markdown"], section)
-                if body is None:
-                    available = convert.outline(page["markdown"]) or "(no headings)"
-                    return tool_result(
-                        f"No section matching {section!r}. Available:\n\n{available}")
-                return tool_result(_cap(warn + body, max_chars))
-
-            return tool_result(_cap(warn + page["markdown"], max_chars))
-
-        # Unreachable: router validates the name first.
-        return tool_result(json.dumps({"error": f"Unknown tool: {name}"}), is_error=True)
-
+        text = await loop.run_in_executor(
+            None, _HANDLERS[name], arguments, report if progress else _no_progress)
+        return tool_result(text)
     except Exception as e:
         return tool_result(json.dumps({"error": str(e), "tool": name}), is_error=True)
+    finally:
+        running = False
 
 
 # ---------------------------------------------------------------------------
@@ -368,13 +425,44 @@ def _negotiate_version(requested: Any) -> str:
     return LATEST_PROTOCOL_VERSION
 
 
-async def handle_request(msg: dict) -> dict | None:
-    method = msg.get("method", "")
+def _invalid_arguments(name: str, arguments: Any) -> str | None:
+    """What is wrong with a tool's arguments, judged by its schema, or None."""
+    if not isinstance(arguments, dict):
+        return f"{name} takes its arguments as an object"
+    schema = SCHEMAS[name]
+    missing = [a for a in schema.get("required", []) if not arguments.get(a)]
+    if missing:
+        return f"{name} requires {' and '.join(repr(a) for a in missing)}"
+    for arg, value in arguments.items():
+        spec = schema["properties"].get(arg, {})
+        if value is None:
+            continue
+        if spec.get("type") == "string" and not isinstance(value, str):
+            return f"{name}: {arg!r} must be a string"
+        if "enum" in spec and value not in spec["enum"]:
+            return f"{name}: {arg!r} must be one of {', '.join(spec['enum'])}; got {value!r}"
+    return None
+
+
+async def handle_request(msg: Any) -> dict | None:
+    """Answer one JSON-RPC message, or return None when it calls for no answer."""
+    if not isinstance(msg, dict):
+        return jsonrpc_error(None, -32600, "Invalid Request: a message must be a JSON object")
     req_id = msg.get("id")
-    params = msg.get("params") or {}
+    if req_id is not None and not isinstance(req_id, (str, int, float)):
+        return jsonrpc_error(None, -32600, "Invalid Request: id must be a string or a number")
+    method = msg.get("method")
+    if not isinstance(method, str):
+        if "result" in msg or "error" in msg:
+            return None  # a response; this server sends no requests, so nothing awaits it
+        return jsonrpc_error(req_id, -32600, "Invalid Request: method is missing")
 
     if req_id is None:
         return None  # a notification (e.g. notifications/initialized); nothing to return
+
+    params = msg.get("params") or {}
+    if not isinstance(params, dict):
+        return jsonrpc_error(req_id, -32602, "params must be an object")
 
     if method == "initialize":
         return jsonrpc_response(req_id, {
@@ -388,21 +476,19 @@ async def handle_request(msg: dict) -> dict | None:
     if method == "tools/list":
         return jsonrpc_response(req_id, {"tools": TOOLS})
     if method == "tools/call":
-        name = params.get("name", "")
-        if name not in KNOWN_TOOLS:
+        name = params.get("name")
+        if not isinstance(name, str) or name not in SCHEMAS:
             return jsonrpc_error(req_id, -32602, f"Unknown tool: {name}")
         arguments = params.get("arguments") or {}
-        # Missing required arguments are invalid params, not a tool failure. Without
-        # this the handler raises a bare KeyError and the caller receives {"error":
-        # "'url'"}, which says nothing about what went wrong.
-        missing = [a for a in REQUIRED_ARGS[name] if not arguments.get(a)]
-        if missing:
-            return jsonrpc_error(
-                req_id, -32602,
-                f"{name} requires {' and '.join(repr(a) for a in missing)}")
+        # Arguments that do not fit the schema are invalid params, not a tool
+        # failure, and saying which one is wrong lets the caller correct it.
+        problem = _invalid_arguments(name, arguments)
+        if problem:
+            return jsonrpc_error(req_id, -32602, problem)
         # A client that wants progress says so with a token in the request meta;
         # sending notifications it never asked for would be noise.
-        token = ((params.get("_meta") or {}).get("progressToken"))
+        meta = params.get("_meta")
+        token = meta.get("progressToken") if isinstance(meta, dict) else None
         result = await handle_tool_call(name, arguments, _progress_sender(token))
         return jsonrpc_response(req_id, result)
 
@@ -414,11 +500,6 @@ async def handle_request(msg: dict) -> dict | None:
 # ---------------------------------------------------------------------------
 
 
-async def _read_line() -> bytes:
-    loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, sys.stdin.buffer.readline)
-
-
 def _request_timeout() -> int:
     """Ceiling on a single tool call. Without one, a server that never answers
     holds a task for as long as the client is willing to wait."""
@@ -428,71 +509,102 @@ def _request_timeout() -> int:
         return 120
 
 
-async def _dispatch(msg: dict, write_lock: asyncio.Lock) -> None:
-    """Handle one request and write its response, serialising only the write."""
+async def _answer(msg: Any) -> dict | None:
+    """The response to one message. Only cancellation escapes as an exception."""
     req_id = msg.get("id") if isinstance(msg, dict) else None
     try:
-        response = await asyncio.wait_for(handle_request(msg), timeout=_request_timeout())
-    except asyncio.CancelledError:
-        # Cancelled by the client. The spec forbids answering a cancelled request,
-        # so nothing is written; re-raise so the task ends as cancelled.
-        raise
+        return await asyncio.wait_for(handle_request(msg), timeout=_request_timeout())
     except asyncio.TimeoutError:
         # asyncio.TimeoutError, not the builtin: before Python 3.11 they are
         # different classes and wait_for raises the asyncio one, so catching the
         # builtin silently misses the timeout on the minimum supported version.
-        response = jsonrpc_error(
+        return jsonrpc_error(
             req_id, -32603,
             f"Timed out after {_request_timeout()}s. Raise NETLENS_REQUEST_TIMEOUT "
             f"if the target is simply slow.")
     except Exception as e:  # never let a handler kill the server
-        response = jsonrpc_error(req_id, -32603, f"Internal error: {e}")
-    if response is not None:
-        async with write_lock:
-            write_message(response)
+        return jsonrpc_error(req_id, -32603, f"Internal error: {e}")
+
+
+class _Session:
+    """The requests in progress on one connection."""
+
+    def __init__(self):
+        self.write_lock = asyncio.Lock()
+        self.inflight: dict[str | int | float, asyncio.Task] = {}
+        self.replies: set[asyncio.Task] = set()
+
+    def receive(self, line: bytes) -> None:
+        """Start whatever one line of input asks for, without waiting for it.
+
+        A fetch can take seconds, and handling requests one at a time would stall
+        every other call — including pings — behind the slowest page. Responses
+        carry their request id, so they may complete in any order.
+        """
+        try:
+            msg = json.loads(line.decode("utf-8-sig"))
+        except (ValueError, RecursionError):
+            self._later(self._write(jsonrpc_error(None, -32700, "Parse error")))
+            return
+        if isinstance(msg, list) and msg:
+            # A batch. Revision 2025-03-26 requires accepting them: the answers go
+            # back together, as one array.
+            self._later(self._reply([self._start(m) for m in msg], batch=True))
+        else:
+            self._later(self._reply([self._start(msg)]))
+
+    def _start(self, msg: Any) -> asyncio.Task:
+        if isinstance(msg, dict) and msg.get("method") == "notifications/cancelled":
+            self._cancel(msg.get("params"))
+        task = asyncio.create_task(_answer(msg))
+        req_id = msg.get("id") if isinstance(msg, dict) else None
+        if isinstance(req_id, (str, int, float)):
+            self.inflight[req_id] = task
+            task.add_done_callback(lambda t: self.inflight.pop(req_id, None))
+        return task
+
+    def _cancel(self, params: Any) -> None:
+        # A cancellation can arrive after the work finished, so an unknown id is
+        # ignored rather than treated as an error.
+        target = params.get("requestId") if isinstance(params, dict) else None
+        task = self.inflight.get(target) if isinstance(target, (str, int, float)) else None
+        if task:
+            task.cancel()
+
+    def _later(self, work) -> None:
+        task = asyncio.create_task(work)
+        self.replies.add(task)
+        task.add_done_callback(self.replies.discard)
+
+    async def _reply(self, tasks: list[asyncio.Task], batch: bool = False) -> None:
+        # A cancelled request comes back as an exception and is left out: the spec
+        # forbids answering it.
+        done = await asyncio.gather(*tasks, return_exceptions=True)
+        answers = [r for r in done if isinstance(r, dict)]
+        if answers:
+            await self._write(answers if batch else answers[0])
+
+    async def _write(self, data: dict | list) -> None:
+        async with self.write_lock:        # messages must not interleave
+            write_message(data)
+
+    async def finish(self) -> None:
+        """Let requests in progress complete before exiting."""
+        while self.replies:
+            await asyncio.gather(*self.replies, return_exceptions=True)
 
 
 async def main():
-    # Requests are dispatched concurrently: a fetch can take seconds, and handling
-    # them one at a time would stall every other call — including pings — behind
-    # the slowest page. Responses carry their request id, so they may complete in
-    # any order; only the write is serialised, to keep messages from interleaving.
-    write_lock = asyncio.Lock()
-    inflight: dict[object, asyncio.Task] = {}
-
-    while True:
-        raw = await _read_line()
-        if not raw:
-            break  # EOF: client closed stdin, shut down
-        text = raw.strip()
-        if not text:
-            continue
-
-        try:
-            msg = json.loads(text.decode("utf-8-sig"))
-        except (ValueError, UnicodeDecodeError):
-            async with write_lock:
-                write_message(jsonrpc_error(None, -32700, "Parse error"))
-            continue
-
-        if msg.get("method") == "notifications/cancelled":
-            # Stop the work and send nothing: the spec is explicit that a cancelled
-            # request gets no response. A cancellation can arrive after the work
-            # finished, so an unknown id is ignored rather than treated as an error.
-            target = (msg.get("params") or {}).get("requestId")
-            task = inflight.get(target)
-            if task and not task.done():
-                task.cancel()
-            continue
-
-        req_id = msg.get("id")
-        task = asyncio.create_task(_dispatch(msg, write_lock))
-        if req_id is not None:
-            inflight[req_id] = task
-            task.add_done_callback(lambda t, k=req_id: inflight.pop(k, None))
-
-    if inflight:  # let in-flight work finish before exiting
-        await asyncio.gather(*inflight.values(), return_exceptions=True)
+    session = _Session()
+    loop = asyncio.get_running_loop()
+    # Input is read on a thread of its own. Tools use the shared pool, and a reader
+    # waiting there for a free worker would leave pings and cancellations unread
+    # for as long as the fetches take.
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="stdin") as reader:
+        while line := await loop.run_in_executor(reader, sys.stdin.buffer.readline):
+            if line.strip():
+                session.receive(line)
+    await session.finish()                 # end of input: the client closed stdin
 
 
 # ---------------------------------------------------------------------------
@@ -505,31 +617,30 @@ def _cli(argv: list[str]) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
-    if not argv:
-        print("usage: netlens_mcp.server <search|fetch|full|raw> <args...>", file=sys.stderr)
+    modes = {"fetch": "article", "full": "full", "raw": "raw", "outline": "outline"}
+    if not argv or argv[0] not in ("search", *modes):
+        print("usage: netlens_mcp.server <search|fetch|full|raw|outline> <args...>", file=sys.stderr)
         return 2
     cmd, rest = argv[0], argv[1:]
-    if cmd == "search":
-        for r in search.search(" ".join(rest)):
-            line = f"- {r['title']} -> {r['url']}"
-            if r.get("snippet"):
-                line += f"\n    {r['snippet']}"
-            print(line)
-        return 0
-    if cmd in ("fetch", "full", "raw"):
-        if not rest:
-            print(f"usage: netlens_mcp.server {cmd} <url>", file=sys.stderr)
-            return 2
-        res = fetcher.fetch(rest[0])
-        if cmd == "raw":
-            print(f"<!-- {res['url']} (HTTP {res['status']}) -->")
-            print(res["html"])
-        else:
-            mode = "article" if cmd == "fetch" else "full"
-            print(convert.page_to_markdown(res["html"], res["url"], mode=mode)["markdown"])
-        return 0
-    print(f"unknown command: {cmd}", file=sys.stderr)
-    return 2
+    if not rest:
+        print(f"usage: netlens_mcp.server {cmd} <{'query' if cmd == 'search' else 'url'}>", file=sys.stderr)
+        return 2
+    try:
+        if cmd != "search":
+            print(web_fetch({"url": rest[0], "mode": modes[cmd]}))
+            return 0
+        found = json.loads(web_search({"query": " ".join(rest)}))
+    except Exception as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    for r in found["results"]:
+        line = f"- {r['title']} -> {r['url']}"
+        if r.get("snippet"):
+            line += f"\n    {r['snippet']}"
+        print(line)
+    for skipped in found.get("engines_skipped", []):
+        print(f"{skipped['engine']}: {skipped['outcome']}", file=sys.stderr)
+    return 0
 
 
 def main_sync():

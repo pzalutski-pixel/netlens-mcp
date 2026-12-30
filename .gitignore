@@ -20,3 +20,6 @@ npm/server/
 
 # Local MCP configuration
 .mcp.json
+
+# Browser engine storage, written to the working directory by some local tools
+bottles/

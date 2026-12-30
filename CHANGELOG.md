@@ -4,6 +4,66 @@ All notable changes to this project are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-30
+
+### Security
+- **`web_fetch` could be used to reach private addresses.** It requested any URL it
+  was given and followed redirects anywhere, so text on a hostile page could steer an
+  agent into reading a router, a local development server or a cloud metadata
+  endpoint. Loopback, private, link-local and other special-purpose addresses are now
+  refused, for the URL and for every redirect, and connections go only to the
+  addresses that were checked. All earlier versions are affected, on npm and PyPI.
+
+### Changed
+- **Private and local addresses are blocked by default.** If you use `web_fetch` on
+  something like `localhost:3000` or a machine on your network, list it in the new
+  `NETLENS_ALLOW_PRIVATE_HOSTS` setting: host names, addresses and ranges, with an
+  optional port. The SearXNG instance in `NETLENS_SEARXNG_URL` keeps working for
+  searches without being listed.
+- An unknown `engine`, `mode` or other choice is reported as invalid. An unknown
+  engine used to fall back to `auto` and an unknown mode to `full`, without a word.
+- Search outcomes for a page without results give its status, size and own title,
+  such as `HTTP 200, 5,396 characters titled "Captcha", no parsable results`.
+- Requests that time out are not retried. The retry list named them in a form that
+  never matched, and a retry would double how long a dead host stalls the caller.
+- The user's `.curlrc` is not read, because it could turn redirect following back on.
+- The command line runs the same code as the tools, and gains `outline`.
+
+### Fixed
+- **Empty search replies were cached for five minutes**, so an engine that had
+  recovered kept returning nothing. Only replies with results are cached now. (#1)
+- **"No results" hid the reason.** A SearXNG error status, a reply that was not JSON,
+  a missing `NETLENS_SEARXNG_URL` and unresponsive upstream engines are each reported
+  as what they are. (#1)
+- **A malformed message ended the server.** Anything that is not a proper request is
+  answered with the matching JSON-RPC error, and batches are accepted, which protocol
+  revision 2025-03-26 requires.
+- **Part of a page could vanish.** A hidden element containing an unclosed `<p>` or
+  `<li>`, which HTML allows, took the rest of the page with it.
+- Pages with around a thousand unclosed tags failed with a recursion error.
+- **A small hostile page could tie up the server or exhaust its memory**, for example
+  with an enormous `colspan` or a long run of unclosed `<title>` tags. Conversion time
+  and output now stay in proportion to the page.
+- Text at the very end of a page was lost if it contained an `&`, as in "AT&T".
+- **Code lost its indentation** when it was less than four spaces, and had links and
+  emphasis written into it. Code blocks are now returned exactly as written.
+- Plain text, JSON, CSV and similar files had their lines joined and anything in angle
+  brackets removed. They are returned as they are.
+- Comments in code blocks were listed as headings and cut sections short, and asking
+  for a section whose name appears in the page title returned the whole page.
+- Relative links resolved against the address before a redirect, and ignored
+  `<base href>`.
+- `[]` and `{}` in a URL were expanded by `curl` into several requests.
+- **`NETLENS_MAX_BYTES` did not limit memory.** The whole response was read before it
+  was trimmed. The download now stops at the limit, and the result says the page was
+  cut, which was never reported before.
+- Enough slow fetches at once kept the server from reading further messages, pings and
+  cancellations included.
+- Without `curl`, a 4xx or 5xx response raised an error instead of returning the page
+  with a warning.
+- Browser cache files committed by accident are gone from the repository and the PyPI
+  source package.
+
 ## [0.2.3] - 2026-07-26
 
 ### Added

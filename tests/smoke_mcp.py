@@ -7,7 +7,9 @@ followed, a bare KeyError as an error message. This runs in CI on every platform
 so those are caught before a tag rather than after one.
 
 Uses a local HTTP server rather than the internet: CI must not depend on a third
-party being up, and the assertions need content that does not change.
+party being up, and the assertions need content that does not change. That server
+is private by the reader's rules, so it is allowed by address and port, and a
+second one that is not allowed stands in for everything that must stay closed.
 
 Run directly:  python tests/smoke_mcp.py
 """
@@ -35,9 +37,19 @@ PAGE = b"""<!doctype html><html><head><title>Smoke Page</title></head><body>
 
 
 class Handler(BaseHTTPRequestHandler):
+    internal = ""
+
     def do_GET(self):
+        if self.path in ("/moved", "/to-internal"):
+            self.send_response(302)
+            self.send_header("Location", "/dir/page" if self.path == "/moved" else self.internal)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if self.path.startswith("/pdf"):
             body, ctype = b"%PDF-1.5\nbinary junk here", "application/pdf"
+        elif self.path.startswith("/text"):
+            body, ctype = b"key:\n  nested: 1\n", "text/plain"
         else:
             body, ctype = PAGE, "text/html; charset=utf-8"
         self.send_response(200)
@@ -54,10 +66,14 @@ def main() -> int:
     httpd = HTTPServer(("127.0.0.1", 0), Handler)
     base = f"http://127.0.0.1:{httpd.server_port}"
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    other = HTTPServer(("127.0.0.1", 0), Handler)
+    Handler.internal = f"http://127.0.0.1:{other.server_port}/page"
+    threading.Thread(target=other.serve_forever, daemon=True).start()
 
     src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src")
     env = dict(os.environ, PYTHONPATH=src, PYTHONUTF8="1",
-               NETLENS_HOST_DELAY="0", NETLENS_CACHE_TTL="0")
+               NETLENS_HOST_DELAY="0", NETLENS_CACHE_TTL="0",
+               NETLENS_ALLOW_PRIVATE_HOSTS=f"127.0.0.1:{httpd.server_port}")
     proc = subprocess.Popen([sys.executable, "-m", "netlens_mcp"],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, env=env, text=True,
@@ -105,14 +121,31 @@ def main() -> int:
         pdf = fetch(url=base + "/pdf")
         checks.append(("pdf reported not dumped", "a PDF document" in pdf and "binary junk" not in pdf))
 
+        checks.append(("plain text kept as is", fetch(url=base + "/text").endswith("key:\n  nested: 1\n")))
+
         raw = fetch(url=base + "/page", mode="raw")
         checks.append(("raw returns html", "<!doctype html>" in raw.lower()))
+
+        moved = fetch(url=base + "/moved")
+        checks.append(("links follow a redirect", f"{base}/dir/sub/page" in moved))
+
+        for name, url in (("private address refused", Handler.internal),
+                          ("redirect to it refused", base + "/to-internal")):
+            refused = fetch(url=url)
+            checks.append((name, "NETLENS_ALLOW_PRIVATE_HOSTS" in refused and "Main Heading" not in refused))
 
         missing = fetch()
         checks.append(("missing argument rejected", "-32602" in missing or "requires" in missing))
 
         bad = rpc("tools/call", {"name": "no_such_tool", "arguments": {}})
         checks.append(("unknown tool is a protocol error", bad.get("error", {}).get("code") == -32602))
+
+        proc.stdin.write('7\n[{"jsonrpc": "2.0", "id": "b", "method": "ping"}]\n')
+        proc.stdin.flush()
+        replies = [json.loads(proc.stdout.readline()) for _ in range(2)]
+        invalid, batch = sorted(replies, key=lambda m: isinstance(m, list))
+        checks.append(("malformed message survived", invalid["error"]["code"] == -32600))
+        checks.append(("batch answered", batch == [{"jsonrpc": "2.0", "id": "b", "result": {}}]))
 
         checks.append(("ping", rpc("ping").get("result") == {}))
     finally:
@@ -122,6 +155,7 @@ def main() -> int:
         except Exception:
             proc.kill()
         httpd.shutdown()
+        other.shutdown()
 
     width = max(len(n) for n, _ in checks)
     for name, ok in checks:

@@ -3,6 +3,8 @@
 import base64
 import json
 
+import pytest
+
 from netlens_mcp import search
 
 
@@ -111,7 +113,7 @@ def test_search_falls_through_to_next_engine(monkeypatch):
 def test_every_engine_attempt_is_recorded(monkeypatch):
     """Falling through to another engine must never be an invisible decision."""
     monkeypatch.setattr(search, "_run_engine", lambda name, q, limit, *a, **k:
-                        ([], "served a full page with no parsable results", {}))
+                        ([], "HTTP 200, 5,000 characters, no parsable results", {}))
     monkeypatch.delenv("NETLENS_SEARXNG_URL", raising=False)
     monkeypatch.delenv("NETLENS_SEARCH_ENGINE", raising=False)
     out = search.search_detailed("q")
@@ -142,6 +144,91 @@ def test_non_200_is_not_parsed(monkeypatch):
     assert search._run_engine("duckduckgo", "q", 8) == ([], "HTTP 202", {})
 
 
+def test_a_page_without_results_is_described_not_interpreted(monkeypatch):
+    """A challenge page can arrive with status 200. Its size and its own title let
+    the caller see what came back."""
+    page = "<html><head><title>\n Captcha &amp; more </title></head><body>prove it</body></html>"
+    monkeypatch.setattr(search.fetcher, "fetch", lambda url, **k: {"status": 200, "html": page})
+    for engine in search.ENGINES:
+        results, outcome, _ = search._run_engine(engine, "q", 8)
+        assert results == []
+        assert outcome == f'HTTP 200, {len(page)} characters titled "Captcha & more", no parsable results'
+
+
+def test_unknown_engine_is_an_error_that_names_the_valid_ones(monkeypatch):
+    with pytest.raises(ValueError, match="'gogle'. Valid: auto, duckduckgo, bing, mojeek, searxng"):
+        search.search("q", engine="gogle")
+    monkeypatch.setenv("NETLENS_SEARCH_ENGINE", "gogle")
+    with pytest.raises(ValueError, match="in NETLENS_SEARCH_ENGINE"):
+        search.search("q")
+
+
+# --- SearXNG outcomes and caching, against a local server ---------------------
+
+
+@pytest.fixture
+def searxng(internal, monkeypatch):
+    monkeypatch.setenv("NETLENS_SEARXNG_URL", internal.url)
+    monkeypatch.setenv("NETLENS_CACHE_TTL", "300")
+    return internal
+
+
+def _reply(**fields):
+    return 200, {"Content-Type": "application/json"}, json.dumps(fields).encode()
+
+
+HIT = {"title": "T", "url": "https://e.com", "content": "c"}
+
+
+def _outcome(query="q"):
+    return search.search_detailed(query, engine="searxng")["attempts"][0]["outcome"]
+
+
+def test_searxng_not_configured_is_reported():
+    assert _outcome() == "not configured (NETLENS_SEARXNG_URL is not set)"
+
+
+def test_searxng_status_is_reported(searxng):
+    searxng.pages["/search"] = (403, {}, b"Forbidden")
+    assert _outcome() == "HTTP 403"
+
+
+@pytest.mark.parametrize("body", [b"<html><title>SearXNG</title></html>", b"[1, 2]", b""])
+def test_searxng_reply_that_is_not_its_json_is_reported(searxng, body):
+    searxng.pages["/search"] = (200, {}, body)
+    assert f"HTTP 200, {len(body)} characters" in _outcome() and "not JSON" in _outcome()
+
+
+def test_searxng_unresponsive_upstreams_are_reported(searxng):
+    searxng.pages["/search"] = _reply(results=[], unresponsive_engines=[
+        ["brave", "Suspended: too many requests"], ["duckduckgo", "CAPTCHA"]])
+    assert _outcome() == ("no results (unresponsive upstreams: brave: Suspended: too many requests; "
+                          "duckduckgo: CAPTCHA)")
+    searxng.pages["/search"] = _reply(results=[], unresponsive_engines=[])
+    assert _outcome("other") == "no results"
+
+
+def test_an_empty_searxng_reply_is_not_cached(searxng):
+    """The instance recovers in seconds; a cached empty reply would hide that."""
+    searxng.pages["/search"] = _reply(results=[])
+    assert search.search("q", engine="searxng") == []
+    searxng.pages["/search"] = _reply(results=[HIT])
+    assert search.search("q", engine="searxng")[0]["title"] == "T"
+    assert search.search("q", engine="searxng")[0]["title"] == "T"
+    assert len(searxng.requests) == 2, "a reply with results is served from the cache"
+
+
+def test_an_empty_scraped_page_is_not_cached(site, monkeypatch):
+    monkeypatch.setenv("NETLENS_CACHE_TTL", "300")
+    monkeypatch.setitem(search.ENGINES, "mojeek", (lambda q: site.url + "/m?q=" + q, search._parse_mojeek))
+    site.pages["/m"] = (200, {}, b"<title>Captcha</title>")
+    assert search.search("q", engine="mojeek") == []
+    site.pages["/m"] = (200, {}, MOJEEK_HTML.encode())
+    assert len(search.search("q", engine="mojeek")) == 2
+    assert len(search.search("q", engine="mojeek")) == 2
+    assert len(site.requests) == 2
+
+
 def test_scraped_engines_report_unsupported_arguments(monkeypatch):
     """Accepting page/time_range and ignoring them would be a silent lie."""
     results, outcome, _ = search._run_engine("duckduckgo", "q", 8, page=2)
@@ -165,7 +252,7 @@ def test_searxng_passes_filters_and_surfaces_extras(monkeypatch):
         return {"status": 200, "html": json.dumps(payload)}
 
     monkeypatch.setattr(search.fetcher, "fetch", fake_fetch)
-    results, extras = search._searxng("q", 5, page=3, time_range="week", categories="it")
+    results, _, extras = search._searxng("q", 5, page=3, time_range="week", categories="it")
     assert "pageno=3" in seen["url"] and "time_range=week" in seen["url"] and "categories=it" in seen["url"]
     assert results[0]["snippet"] == "snip"
     assert extras["answers"] == ["42"]
@@ -219,7 +306,8 @@ def test_searxng_parses_json(monkeypatch):
     monkeypatch.setenv("NETLENS_SEARXNG_URL", "https://searx.example.org")
     payload = {"results": [{"title": "SX", "url": "https://ex.com", "content": "sx snippet"}]}
     monkeypatch.setattr(search.fetcher, "fetch", lambda url, **k: {"status": 200, "html": json.dumps(payload)})
-    results, extras = search._searxng("q", 8)
+    results, outcome, extras = search._searxng("q", 8)
+    assert outcome == "ok"
     assert results == [{"title": "SX", "url": "https://ex.com", "snippet": "sx snippet"}]
     assert extras == {}          # no answers/infoboxes in this payload
 

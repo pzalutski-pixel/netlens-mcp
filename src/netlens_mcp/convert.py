@@ -15,19 +15,24 @@ id names to decide what is content.
 
 Only non-rendering elements (script/style/head/svg/...) and explicitly hidden
 elements are dropped outright; those cannot contain readable text by definition.
+
+Markup is read the way HTML defines it, end tags that may be omitted included, so
+an element ends where it does in a browser.
 """
 
 import re
+from collections import defaultdict
 from html import unescape
 from html.parser import HTMLParser
 from urllib.parse import urljoin
 
 # Void elements never get an end tag.
-_VOID = {"br", "img", "hr", "input", "meta", "link", "col", "wbr", "source", "area"}
+_VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta",
+         "param", "source", "track", "wbr"}
 
 # Elements that never render readable text. Safe to drop: this is about what a
 # browser paints, not a guess about what the content "is".
-_NON_RENDERING = {"script", "style", "noscript", "head", "svg", "template", "canvas"}
+_NON_RENDERING = {"script", "style", "noscript", "head", "title", "svg", "template", "canvas"}
 
 # Block-level tags that are plausible containers for an article body.
 _CANDIDATES = {"div", "section", "article", "main", "td", "blockquote", "body", "form"}
@@ -43,13 +48,24 @@ _BLOCK_BREAK = {
 
 
 class _Node:
-    __slots__ = ("tag", "attrs", "children", "parent", "text", "_stats")
+    """An element or, when `tag` is None, a piece of text.
+
+    `parent` is the enclosing open element, and `level` how many of those there are.
+    `sink` is where this element's content goes: normally itself, None when the
+    element is dropped, and an ancestor when it sits too deep to get a place of its
+    own. `depth` is its distance from the root in the finished tree.
+    """
+
+    __slots__ = ("tag", "attrs", "children", "parent", "level", "sink", "depth", "text", "_stats")
 
     def __init__(self, tag, attrs=None, parent=None, text=None):
         self.tag = tag              # None for text nodes
         self.attrs = attrs or {}
         self.children = []
         self.parent = parent
+        self.level = parent.level + 1 if parent else 0
+        self.sink = self
+        self.depth = 0
         self.text = text
         self._stats = None
 
@@ -79,7 +95,7 @@ def _px(value: str | None) -> float | None:
     """Numeric length in px, or None if it isn't a plain length."""
     if not value:
         return None
-    m = re.fullmatch(r"(-?\d*\.?\d+)(px|pt|em|rem|%|vh|vw)?", value)
+    m = re.fullmatch(r"(-?(?:\d+(?:\.\d+)?|\.\d+))(px|pt|em|rem|%|vh|vw)?", value)
     return float(m.group(1)) if m else None
 
 
@@ -150,55 +166,167 @@ def _is_ad(attrs: dict) -> bool:
     return any(m in ident for m in _AD_MARKERS) if ident.strip() else False
 
 
+# Elements nested deeper than this add no level of their own: their content joins
+# the last level that fits. Browsers do the same at 512. Everything below walks the
+# tree recursively, so this also keeps any page within Python's recursion limit.
+_MAX_DEPTH = 256
+
+# HTML lets many end tags be left out, and says what implies them. Without these
+# rules every unclosed <p> or <li> would hold the rest of the page inside it.
+_TABLE_PARTS = {"table", "caption", "colgroup", "thead", "tbody", "tfoot", "tr", "td", "th"}
+_SECTIONS = {"thead", "tbody", "tfoot"}
+
+# An end tag, or an implied one, never reaches out of these.
+_SCOPE = {"table", "caption", "td", "th", "object", "template"}
+
+# Starting one of these ends an open <p>.
+_ENDS_P = {
+    "address", "article", "aside", "blockquote", "center", "dd", "details", "dialog", "dir",
+    "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3",
+    "h4", "h5", "h6", "header", "hgroup", "hr", "li", "main", "menu", "nav", "ol", "p", "pre",
+    "search", "section", "summary", "table", "ul",
+}
+
+# Start tag -> (open elements it ends, elements that stop the search for one).
+_IMPLIED_END = {
+    "li": ({"li"}, _SCOPE | {"ul", "ol", "menu"}),
+    "dt": ({"dt", "dd"}, _SCOPE | {"dl"}),
+    "dd": ({"dt", "dd"}, _SCOPE | {"dl"}),
+    "option": ({"option"}, _SCOPE | {"select", "datalist"}),
+    "optgroup": ({"option", "optgroup"}, _SCOPE | {"select"}),
+}
+
+# Start tag -> the open elements it can sit in directly. Whatever is open inside
+# the nearest one ends.
+_BELONGS_IN = {
+    "td": {"tr"}, "th": {"tr"},
+    "tr": _SECTIONS | {"table"},
+    "thead": {"table"}, "tbody": {"table"}, "tfoot": {"table"},
+    "caption": {"table"}, "colgroup": {"table"},
+}
+
+# What may appear in <head>. Anything else means the page left out </head>.
+_HEAD_CONTENT = {"base", "link", "meta", "noscript", "script", "style", "template", "title"}
+
+# A longer <base href> is ignored. It is written out in front of every relative link,
+# so a page could otherwise turn a little markup into an unbounded amount of text.
+_MAX_BASE_HREF = 2000
+
+
 class _TreeBuilder(HTMLParser):
-    """Builds a lightweight DOM. Drops only non-rendering and hidden elements."""
+    """Builds a lightweight DOM. Drops only non-rendering and hidden elements.
+
+    A dropped element is opened and closed like any other, so it ends exactly where
+    it would in a browser; only its content goes nowhere. The page's title and
+    <base href> are noted on the way.
+    """
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.root = _Node("body")
         self.cur = self.root
-        self._drop_depth = 0
+        self.title = ""
+        self.base_href = ""
+        self._title_parts: list[str] | None = None      # collecting while a list
+        self._open = defaultdict(list)                   # open elements by tag, innermost last
+
+    def _innermost(self, tags):
+        return max((self._open[t][-1] for t in tags if self._open[t]), key=lambda n: n.level, default=None)
+
+    def _enclosing(self, tags, stop=frozenset()):
+        """The nearest open element in `tags`, looking no further out than `stop`.
+
+        Looked up by tag rather than by walking outwards, so the cost of a tag does
+        not grow with how deep a page nests.
+        """
+        found = self._innermost(tags)
+        if found is None:
+            return None
+        barrier = self._innermost(stop)
+        return found if barrier is None or barrier.level <= found.level else None
+
+    def _close_through(self, node):
+        """Close `node` and everything open inside it."""
+        while self.cur is not node:
+            self._open[self.cur.tag].pop()
+            self.cur = self.cur.parent
+        self._open[node.tag].pop()
+        self.cur = node.parent
+
+    def _close_implied(self, tag):
+        if self.cur.tag == "head" and tag not in _HEAD_CONTENT:
+            self._close_through(self.cur)
+        if tag in _ENDS_P:
+            paragraph = self._enclosing({"p"}, _SCOPE | {"button"})
+            if paragraph:
+                self._close_through(paragraph)
+        if tag in _IMPLIED_END:
+            ends, stop = _IMPLIED_END[tag]
+            while (node := self._enclosing(ends, stop)):
+                self._close_through(node)
+        elif tag in _BELONGS_IN:
+            home = self._enclosing(_BELONGS_IN[tag], {"table"})
+            while home and self.cur is not home:
+                self._close_through(self.cur)
+
+    def _add(self, node):
+        """Put a node where the current element's content goes."""
+        if self.cur.sink is not None:
+            self.cur.sink.children.append(node)
 
     def handle_starttag(self, tag, attrs):
+        if self._title_parts is not None:       # a title is text, whatever it looks like
+            self._title_parts.append(self.get_starttag_text() or "")
+            return
         a = dict(attrs)
-        if self._drop_depth:
-            if tag not in _VOID:
-                self._drop_depth += 1
+        self._close_implied(tag)
+        if tag in ("html", "body"):             # the root stands for both
             return
-        if tag in _NON_RENDERING or _is_hidden(a) or _is_ad(a):
-            if tag not in _VOID:
-                self._drop_depth = 1
-            return
-        if tag in _VOID:
-            self.cur.children.append(_Node(tag, a, self.cur))
-            return
+        if tag == "base" and not self.base_href and len(a.get("href") or "") <= _MAX_BASE_HREF:
+            self.base_href = (a.get("href") or "").strip()
+        if tag == "title" and not self.title and not self._open["svg"]:
+            self._title_parts = []
         node = _Node(tag, a, self.cur)
-        self.cur.children.append(node)
-        self.cur = node
+        sink = self.cur.sink
+        if sink is None or tag in _NON_RENDERING or _is_hidden(a) or _is_ad(a):
+            node.sink = None
+        elif tag in _VOID:
+            self._add(node)
+        elif sink.depth >= _MAX_DEPTH:
+            node.sink = sink
+        else:
+            node.depth = sink.depth + 1
+            self._add(node)
+        if tag not in _VOID:
+            self._open[tag].append(node)
+            self.cur = node
 
     def handle_startendtag(self, tag, attrs):
-        if not self._drop_depth and tag not in _NON_RENDERING:
-            self.cur.children.append(_Node(tag, dict(attrs), self.cur))
+        if tag in _VOID or self._title_parts is not None:
+            self.handle_starttag(tag, attrs)
+        elif tag not in _NON_RENDERING:
+            self._add(_Node(tag, dict(attrs), self.cur))
 
     def handle_endtag(self, tag):
-        if self._drop_depth:
-            self._drop_depth -= 1
-            return
-        if tag in _VOID:
-            return
-        # Close up to the matching open tag; tolerate unbalanced markup.
-        node = self.cur
-        while node is not self.root:
-            if node.tag == tag:
-                self.cur = node.parent or self.root
+        if self._title_parts is not None:
+            if tag not in ("title", "head"):
+                self._title_parts.append(f"</{tag}>")
                 return
-            node = node.parent
-        # No matching open tag: ignore stray close.
+            self.title = " ".join("".join(self._title_parts).split())
+            self._title_parts = None
+        # An end tag with no matching start in reach is a stray, and is ignored.
+        node = self._enclosing({tag}, {"table"} if tag in _TABLE_PARTS else _SCOPE)
+        if node:
+            self._close_through(node)
 
     def handle_data(self, data):
-        if self._drop_depth or not data:
+        if self._title_parts is not None:
+            self._title_parts.append(data)
             return
-        self.cur.children.append(_Node(None, None, self.cur, data))
+        if self.cur.tag == "head" and data.strip():
+            self._close_through(self.cur)
+        # NUL marks a finished block in the writer, and is not a character HTML allows.
+        self._add(_Node(None, None, self.cur, data.replace("\0", "")))
 
 
 # ---------------------------------------------------------------------------
@@ -304,6 +432,10 @@ def _best_node(root: _Node) -> _Node:
 _RAIL_MIN_CHARS = 200
 _RAIL_DENSITY = 0.8
 
+# Markdown nested deeper than this is not told apart by its indentation any more, and
+# the spaces would come to outweigh the text.
+_MAX_INDENT = 20
+
 # href schemes that are not places a reader can go.
 _NON_NAVIGABLE_SCHEMES = {"javascript", "data", "blob", "about"}
 
@@ -386,7 +518,8 @@ class _Writer:
         self.links = links
         self.bufs: list[list[str]] = [[]]
         self.list_stack: list[list] = []
-        self.in_pre = False
+        self.code_blocks: list[str] = []
+        self.in_cell = False
         self.root: _Node | None = None
         self.root_text = 0
         self.prune_rails = True
@@ -408,7 +541,7 @@ class _Writer:
         "../x" resolves against the page's directory, and getting that wrong
         emits links the reader cannot follow.
         """
-        base = self.page_url or self.base_url
+        base = self.base_url or self.page_url
         if not base:
             return "https:" + href if href.startswith("//") else href
         try:
@@ -434,12 +567,9 @@ class _Writer:
 
     def walk(self, node: _Node):
         if node.tag is None:
-            if self.in_pre:
-                self.emit(node.text or "")
-            else:
-                collapsed = re.sub(r"\s+", " ", node.text or "")
-                if collapsed:
-                    self.emit(collapsed)
+            collapsed = re.sub(r"\s+", " ", node.text or "")
+            if collapsed:
+                self.emit(collapsed)
             return
 
         tag = node.tag
@@ -471,18 +601,12 @@ class _Writer:
                 self.emit(_render_table(self._table_rows(node)))
             return
         if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
-            self.emit("\n\n" + "#" * int(tag[1]) + " ")
-            for c in node.children:
-                self.walk(c)
-            self.emit("\n\n")
+            text = " ".join(self._capture(node).split())    # a heading is one line
+            if text:
+                self.emit("\n\n" + "#" * int(tag[1]) + f" {text}\n\n")
             return
         if tag == "pre":
-            self.in_pre = True
-            self.emit("\n\n```\n")
-            for c in node.children:
-                self.walk(c)
-            self.in_pre = False
-            self.emit("\n```\n\n")
+            self._code_block(_raw_text(node))
             return
         if tag in ("ul", "ol"):
             self.list_stack.append([tag, 0])
@@ -493,7 +617,7 @@ class _Writer:
                 self.emit("\n")
             return
         if tag == "li":
-            depth = max(0, len(self.list_stack) - 1)
+            depth = min(max(0, len(self.list_stack) - 1), _MAX_INDENT)
             if self.list_stack and self.list_stack[-1][0] == "ol":
                 self.list_stack[-1][1] += 1
                 marker = f"{self.list_stack[-1][1]}. "
@@ -511,7 +635,7 @@ class _Writer:
             prefix = suffix = "**"
         elif tag in ("i", "em"):
             prefix = suffix = "*"
-        elif tag == "code" and not self.in_pre:
+        elif tag == "code":
             prefix = suffix = "`"
         elif tag == "blockquote":
             prefix, suffix = "\n\n> ", "\n"
@@ -523,8 +647,28 @@ class _Writer:
             self.walk(c)
         self.emit(suffix)
 
+    def _code_block(self, code: str):
+        """Fence preformatted text exactly as it is.
+
+        The block is set aside and a marker emitted in its place, so the whitespace
+        clean-up that suits prose never touches it.
+        """
+        code = code.removeprefix("\n").rstrip("\n")    # a newline after <pre> is not content
+        if not code.strip():
+            return
+        longest = max((len(run) for run in re.findall("`+", code)), default=0)
+        if self.in_cell:                 # a table cell holds one line
+            ticks = "`" * (longest + 1)
+            pad = " " if longest else ""
+            self.emit(f"{ticks}{pad}{' '.join(code.split())}{pad}{ticks}")
+            return
+        fence = "`" * max(3, longest + 1)
+        self.emit(f"\n\n\0{len(self.code_blocks)}\0\n\n")
+        self.code_blocks.append(f"{fence}\n{code}\n{fence}")
+
     def _table_rows(self, table: _Node) -> list[list[tuple]]:
         rows: list[list[tuple]] = []
+        outer, self.in_cell = self.in_cell, True
         for tr in _rows_of(table):
             row = []
             for cell in tr.children:
@@ -536,10 +680,43 @@ class _Writer:
                     ))
             if row:
                 rows.append(row)
+        self.in_cell = outer
         return rows
 
     def result(self) -> str:
-        return _tidy("".join(self.bufs[0]))
+        text = _tidy("".join(self.bufs[0]))
+        return re.sub("\0(\\d+)\0", lambda m: self.code_blocks[int(m.group(1))], text)
+
+
+# Children of a <pre> that start on a new line. Cells share their row's line.
+_OWN_LINE = _BLOCK_BREAK - {"td", "th"}
+
+
+def _raw_text(node: _Node) -> str:
+    """The text of a <pre> as displayed: characters unchanged, no Markdown added.
+    A line break or a block-level child starts a new line, as it does on screen."""
+    out: list[str] = []
+
+    def new_line():
+        if out and not out[-1].endswith("\n"):
+            out.append("\n")
+
+    def walk(n: _Node):
+        for c in n.children:
+            if c.tag is None:
+                if c.text:
+                    out.append(c.text)
+            elif c.tag == "br":
+                out.append("\n")
+            elif c.tag in _OWN_LINE:
+                new_line()
+                walk(c)
+                new_line()
+            else:
+                walk(c)
+
+    walk(node)
+    return "".join(out)
 
 
 def _int_attr(value, default: int) -> int:
@@ -549,13 +726,24 @@ def _int_attr(value, default: int) -> int:
         return default
 
 
+# A table is written out as a full grid, and markup of a few bytes can ask for one of
+# any size. HTML itself limits a colspan to 1000; the total covers everything else, at
+# a size no page meant for reading comes near.
+_MAX_COLSPAN = 1000
+_MAX_GRID = 250_000
+
+
 def _render_table(rows: list[list[tuple]]) -> str:
     """Render rows of (text, colspan, rowspan) cells as a GFM table.
 
     Expands spans onto an explicit grid: a rowspan repeats its value down the
     first column; a colspan keeps the value in its first column and blanks the
-    rest, so columns stay aligned.
+    rest, so columns stay aligned. A grid over the size limit is written as plain
+    lines, one per row, which keeps the text without the padding.
     """
+    def as_lines() -> str:
+        return "\n\n" + "\n".join(" ".join(text for text, _, _ in row if text) for row in rows) + "\n\n"
+
     matrix: dict[tuple[int, int], str] = {}
     occupied: set[tuple[int, int]] = set()
     nrows = len(rows)
@@ -563,6 +751,9 @@ def _render_table(rows: list[list[tuple]]) -> str:
     for r, raw in enumerate(rows):
         c = 0
         for text, colspan, rowspan in raw:
+            colspan, rowspan = min(colspan, _MAX_COLSPAN), min(rowspan, nrows - r)
+            if len(occupied) + colspan * rowspan > _MAX_GRID:
+                return as_lines()
             while (r, c) in occupied:
                 c += 1
             for dr in range(rowspan):
@@ -575,6 +766,8 @@ def _render_table(rows: list[list[tuple]]) -> str:
         maxc = max(maxc, cc + 1)
     if nrows == 0 or maxc == 0:
         return ""
+    if nrows * maxc > _MAX_GRID:
+        return as_lines()
 
     def clean(s: str) -> str:
         return re.sub(r"\s+", " ", s).replace("|", r"\|").strip()
@@ -611,10 +804,15 @@ def _tidy(text: str) -> str:
 _MIN_RECALL = 0.25
 
 
-def _parse(html: str) -> _Node:
+def _parse(html: str) -> _TreeBuilder:
     builder = _TreeBuilder()
     builder.feed(html)
-    return builder.root
+    # What the parser holds back at the end is either text, kept in case an entity
+    # goes on, or a tag that never finishes, which shows nothing. Its own close()
+    # would rescan the rest of the page once for every unfinished tag.
+    if not builder.rawdata.startswith("<"):
+        builder.handle_data(unescape(builder.rawdata))
+    return builder
 
 
 def _write(node: _Node, base_url: str, page_url: str = "", links: str = "inline") -> str:
@@ -632,19 +830,44 @@ def _write(node: _Node, base_url: str, page_url: str = "", links: str = "inline"
 
 def html_to_markdown(html: str, base_url: str = "") -> str:
     """Convert an HTML fragment or document to Markdown (no content selection)."""
-    return _write(_parse(html), base_url)
+    return _write(_parse(html).root, base_url)
 
 
-_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.M)
+_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(\S.*)$", re.M)
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$", re.M)
+
+
+def _fenced_spans(markdown: str) -> list[tuple[int, int]]:
+    """(start, end) of every fenced code block. A fence closes on a line holding
+    only the same character, at least as many times. One that is never closed is
+    not counted, so a stray ``` cannot hide the rest of the headings."""
+    spans = []
+    opened = None
+    for m in _FENCE_RE.finditer(markdown):
+        run, rest = m.group(1), m.group(2)
+        if opened is None:
+            if run[0] == "~" or "`" not in rest:
+                opened = m
+        elif run[0] == opened.group(1)[0] and len(run) >= len(opened.group(1)) and not rest.strip():
+            spans.append((opened.start(), m.end()))
+            opened = None
+    return spans
 
 
 def split_sections(markdown: str) -> list[dict]:
-    """Split rendered Markdown into sections at heading boundaries.
+    """Split Markdown into sections at heading boundaries.
 
     Returns [{level, title, body}] in document order. Text before the first
-    heading becomes an untitled level-0 section so nothing is lost.
+    heading becomes an untitled level-0 section so nothing is lost. A line that
+    looks like a heading inside a code block is code.
     """
-    marks = list(_HEADING_RE.finditer(markdown))
+    code = _fenced_spans(markdown)
+    marks, i = [], 0
+    for m in _HEADING_RE.finditer(markdown):
+        while i < len(code) and code[i][1] < m.start():
+            i += 1
+        if i == len(code) or m.start() < code[i][0]:
+            marks.append(m)
     if not marks:
         return [{"level": 0, "title": "", "body": markdown}]
 
@@ -677,26 +900,52 @@ def outline(markdown: str) -> str:
     return "\n".join(lines)
 
 
+def _plain(title: str) -> str:
+    """Heading text for comparison: no link targets, markup or permalink signs."""
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", title[:1000])
+    return re.sub(r"[*`]", "", text).strip(" #\u00b6").lower()
+
+
 def select_section(markdown: str, wanted: str) -> str | None:
     """One section and everything nested under it, matched on heading text.
 
-    Matching is case-insensitive and accepts a substring, because a caller
-    working from an outline will not reproduce punctuation exactly.
+    Matching is case-insensitive. A heading that is exactly `wanted` wins; failing
+    that, the first that contains it, because a caller working from an outline will
+    not reproduce punctuation exactly. Between equal matches the page's own title
+    comes last: everything is nested under it, so it stands for the whole page.
     """
     sections = split_sections(markdown)
-    needle = wanted.strip().lower()
-    for i, s in enumerate(sections):
-        if not s["title"]:
-            continue
-        title = s["title"].lower()
-        if title == needle or needle in title:
-            parts = [s["body"]]
-            for nxt in sections[i + 1:]:
-                if nxt["level"] <= s["level"] and nxt["title"]:
-                    break
-                parts.append(nxt["body"])   # a subsection of the match
-            return "\n\n".join(p for p in parts if p)
-    return None
+    needle = _plain(wanted)
+    if not needle:
+        return None
+    titles = [_plain(s["title"]) for s in sections]
+    first = next((i for i, title in enumerate(titles) if title), 0)
+    page_title = titles[first] if sections[first]["level"] == 1 else ""
+
+    def rank(i: int) -> tuple:
+        is_page_title = sections[i]["level"] == 1 and titles[i] in page_title
+        return titles[i] != needle, is_page_title, i
+
+    matches = [i for i, title in enumerate(titles) if needle in title]
+    if not matches:
+        return None
+    found = min(matches, key=rank)
+    parts = [sections[found]["body"]]
+    for nxt in sections[found + 1:]:
+        if nxt["level"] <= sections[found]["level"] and nxt["title"]:
+            break
+        parts.append(nxt["body"])           # a subsection of the match
+    return "\n\n".join(p for p in parts if p)
+
+
+def _link_base(url: str, base_href: str) -> str:
+    """What relative links on the page resolve against: its address, unless the
+    page names another with <base href>."""
+    try:
+        base = urljoin(url, base_href)
+    except ValueError:
+        return url
+    return base if base.startswith(("http://", "https://")) else url
 
 
 def page_to_markdown(html: str, url: str = "", mode: str = "article", links: str = "inline") -> dict:
@@ -711,16 +960,8 @@ def page_to_markdown(html: str, url: str = "", mode: str = "article", links: str
     assembled by JavaScript. Reporting that beats returning an empty string with a
     success status, which an agent cannot distinguish from a genuinely empty page.
     """
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
-    title = unescape(re.sub(r"\s+", " ", title_match.group(1)).strip()) if title_match else ""
-
-    body_match = re.search(r"<body[^>]*>(.*)</body>", html, re.I | re.S)
-    body_html = body_match.group(1) if body_match else html
-
-    base = re.match(r"(https?://[^/]+)", url)
-    base_url = base.group(1) if base else ""
-
-    root = _parse(body_html)
+    page = _parse(html)
+    root, title = page.root, page.title
     page_text = _stats(root)[0]
 
     region, selected = root, False
@@ -731,7 +972,7 @@ def page_to_markdown(html: str, url: str = "", mode: str = "article", links: str
             if page_text == 0 or _stats(candidate)[0] / page_text >= _MIN_RECALL:
                 region, selected = candidate, True
 
-    body_md = _write(region, base_url, url, links)
+    body_md = _write(region, _link_base(url, page.base_href), url, links)
     header = f"# {title}\n\n" if title else ""
     if url:
         header += f"_Source: {url}_\n\n"

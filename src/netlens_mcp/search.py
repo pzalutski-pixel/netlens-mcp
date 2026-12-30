@@ -9,7 +9,7 @@ Engines are pluggable and selectable:
   the next.
 * A specific engine can be forced by name (``duckduckgo``, ``bing``, ``mojeek``,
   ``searxng``), via the web_search ``engine`` argument or the
-  ``NETLENS_SEARCH_ENGINE`` environment variable.
+  ``NETLENS_SEARCH_ENGINE`` environment variable. An unknown name is an error.
 * ``searxng`` targets a self-hosted/public SearXNG JSON endpoint set via
   ``NETLENS_SEARXNG_URL`` (e.g. https://searx.example.org); when configured it is
   also tried first in ``auto`` mode.
@@ -45,6 +45,20 @@ SAFETY_MAX_RESULTS = 25
 
 def _strip_tags(s: str) -> str:
     return unescape(re.sub(r"<[^>]+>", "", s)).strip()
+
+
+def _describe(res: dict) -> str:
+    """What a reply that held no results looked like, in measurable terms.
+
+    The page's own title usually says what it is — "Captcha", or the query on a
+    genuine results page — without this code having to guess.
+    """
+    html = res.get("html") or ""
+    # Only the start is searched: a title sits there, and the pattern is slow on a
+    # long page full of unclosed ones.
+    m = re.search(r"<title[^>]*>(.*?)</title>", html[:20_000], re.I | re.S)
+    title = re.sub(r"\s+", " ", _strip_tags(m.group(1)))[:100] if m else ""
+    return f"HTTP {res.get('status')}, {len(html):,} characters" + (f' titled "{title}"' if title else "")
 
 
 def _q(query: str) -> str:
@@ -141,13 +155,35 @@ ENGINES = {
 }
 
 
+ENGINE_NAMES = ("auto", *ENGINES, "searxng")
+
+
+def _searxng_payload(res: dict) -> dict | None:
+    """The reply as SearXNG's JSON object, or None when it is something else."""
+    try:
+        data = json.loads(res.get("html") or "")
+    except (ValueError, RecursionError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _unresponsive(data: dict) -> str:
+    """The upstream engines SearXNG could not use, with the reasons it gives."""
+    named = []
+    for entry in data.get("unresponsive_engines") or []:
+        parts = entry if isinstance(entry, (list, tuple)) else [entry]
+        named.append(": ".join(str(p) for p in parts if p))
+    return "; ".join(named)
+
+
 def _searxng(query: str, limit: int, page: int = 1, time_range: str | None = None,
-             categories: str | None = None) -> tuple[list[dict], dict]:
+             categories: str | None = None) -> tuple[list[dict], str, dict]:
     """Query a SearXNG JSON endpoint (URL from NETLENS_SEARXNG_URL).
 
-    Returns (results, extras). `extras` carries the direct answers, infoboxes and
-    suggestions SearXNG assembles from its upstreams — material a scraped results
-    page does not expose, and which often answers the question outright.
+    Returns (results, outcome, extras). `extras` carries the direct answers,
+    infoboxes and suggestions SearXNG assembles from its upstreams — material a
+    scraped results page does not expose, and which often answers the question
+    outright.
 
     A self-hosted instance is usually on the local network, where "unreachable"
     means the box is off rather than the internet being slow. It is tried first in
@@ -156,7 +192,7 @@ def _searxng(query: str, limit: int, page: int = 1, time_range: str | None = Non
     """
     base = os.environ.get("NETLENS_SEARXNG_URL")
     if not base:
-        return [], {}
+        return [], "not configured (NETLENS_SEARXNG_URL is not set)", {}
     try:
         timeout = max(1, int(os.environ.get("NETLENS_SEARXNG_TIMEOUT", "8")))
     except ValueError:
@@ -171,20 +207,24 @@ def _searxng(query: str, limit: int, page: int = 1, time_range: str | None = Non
         params["categories"] = categories
 
     url = base.rstrip("/") + "/search?" + urllib.parse.urlencode(params)
-    res = fetcher.fetch(url, timeout=timeout, connect_timeout=min(3, timeout))
-    if res.get("status") and res["status"] >= 400:
-        return [], {}
-    try:
-        data = json.loads(res["html"])
-    except (ValueError, TypeError):
-        return [], {}
+    # The operator chose this address, and it is usually a private one.
+    # An empty reply is often a moment's trouble upstream, so only one with results
+    # is worth repeating from the cache.
+    res = fetcher.fetch(url, timeout=timeout, connect_timeout=min(3, timeout), trusted=True,
+                        cacheable=lambda r: bool((_searxng_payload(r) or {}).get("results")))
+    if res.get("status") != 200:
+        return [], f"HTTP {res.get('status')}", {}
+    data = _searxng_payload(res)
+    if data is None:
+        return [], (f"{_describe(res)}, not JSON (SearXNG serves JSON only when "
+                    f"search.formats in its settings.yml includes json)"), {}
 
     results = [
         {"title": r.get("title", ""), "url": r.get("url", ""), "snippet": r.get("content", "")}
-        for r in data.get("results", [])[:limit]
+        for r in (data.get("results") or [])[:limit]
     ]
     extras: dict = {}
-    answers = [a.get("answer") for a in data.get("answers", []) if isinstance(a, dict) and a.get("answer")]
+    answers = [a.get("answer") for a in data.get("answers") or [] if isinstance(a, dict) and a.get("answer")]
     if answers:
         extras["answers"] = answers
     if data.get("infoboxes"):
@@ -194,7 +234,10 @@ def _searxng(query: str, limit: int, page: int = 1, time_range: str | None = Non
         ]
     if data.get("suggestions"):
         extras["suggestions"] = data["suggestions"][:8]
-    return results, extras
+    if results:
+        return results, "ok", extras
+    down = _unresponsive(data)
+    return [], "no results" + (f" (unresponsive upstreams: {down})" if down else ""), extras
 
 
 def _run_engine(name: str, query: str, limit: int, page: int = 1,
@@ -203,12 +246,12 @@ def _run_engine(name: str, query: str, limit: int, page: int = 1,
     """Run one engine. Returns (results, outcome, extras).
 
     `outcome` records what was observed, not what it means: an HTTP status, or
-    that a full page produced nothing parsable. Whether that is throttling, a
-    markup change or a genuine absence of matches is not knowable from here.
+    the size and title of a page that held nothing parsable. Whether that is
+    throttling, a markup change or a genuine absence of matches is not knowable
+    from here.
     """
     if name == "searxng":
-        results, extras = _searxng(query, limit, page, time_range, categories)
-        return results, ("ok" if results else "no results"), extras
+        return _searxng(query, limit, page, time_range, categories)
 
     # The scraped engines expose one page of results and no filtering that can be
     # relied on. Saying so beats accepting the argument and ignoring it.
@@ -218,7 +261,9 @@ def _run_engine(name: str, query: str, limit: int, page: int = 1,
         return [], f"does not support {', '.join(unsupported)} (SearXNG only)", {}
 
     build, parse = ENGINES[name]
-    res = fetcher.fetch(build(query))
+    # A page without results may be a challenge or a throttling notice served with
+    # status 200. Caching it would keep the engine silent after it has recovered.
+    res = fetcher.fetch(build(query), cacheable=lambda r: bool(parse(r.get("html") or "", limit)))
     status = res.get("status")
     # Only 200 delivers the resource. A GET answered with another 2xx — 202 in
     # particular — is not the results page but the server saying something else,
@@ -226,26 +271,20 @@ def _run_engine(name: str, query: str, limit: int, page: int = 1,
     if status is not None and status != 200:
         return [], f"HTTP {status}", {}
 
-    html = res.get("html") or ""
-    results = parse(html, limit)
+    results = parse(res.get("html") or "", limit)
     if results:
         return results, "ok", {}
-    return [], ("served a full page with no parsable results"
-                if len(html) > _SUBSTANTIAL_PAGE else "no results"), {}
-
-
-def available_engines() -> list[str]:
-    engines = ["auto", *ENGINES.keys()]
-    if os.environ.get("NETLENS_SEARXNG_URL"):
-        engines.append("searxng")
-    return engines
+    return [], f"{_describe(res)}, no parsable results", {}
 
 
 def _resolve_order(engine: str | None) -> tuple[str, ...]:
-    engine = (engine or os.environ.get("NETLENS_SEARCH_ENGINE") or "auto").lower()
-    if engine == "searxng" or engine in ENGINES:
-        return (engine,)
-    # auto (or anything unrecognized): try SearXNG first if configured, then the chain.
+    name = (engine or os.environ.get("NETLENS_SEARCH_ENGINE") or "auto").strip().lower()
+    if name not in ENGINE_NAMES:
+        source = "" if engine else " in NETLENS_SEARCH_ENGINE"
+        raise ValueError(f"Unknown search engine {name!r}{source}. Valid: {', '.join(ENGINE_NAMES)}")
+    if name != "auto":
+        return (name,)
+    # SearXNG first if configured, then the chain.
     if os.environ.get("NETLENS_SEARXNG_URL"):
         return ("searxng", *DEFAULT_ORDER)
     return DEFAULT_ORDER
@@ -278,10 +317,6 @@ def search_detailed(query: str, limit: int | None = None, engine: str | None = N
             return {"results": results, "engine": name, "attempts": attempts, "extras": extras}
 
     return {"results": [], "engine": None, "attempts": attempts, "extras": {}}
-
-
-# A results page this large that yields nothing was served fine and parsed badly.
-_SUBSTANTIAL_PAGE = 10_000
 
 
 def search(query: str, limit: int | None = None, engine: str | None = None) -> list[dict]:

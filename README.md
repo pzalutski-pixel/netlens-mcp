@@ -6,8 +6,8 @@
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 
-An MCP server for **unobstructed web reading**. It fetches any URL directly with
-browser-like headers — past `robots.txt` and naive bot blocks — and returns the
+An MCP server for **unobstructed web reading**. It fetches any public URL directly
+with browser-like headers — past `robots.txt` and naive bot blocks — and returns the
 **full page** as clean, ad-stripped Markdown, not a summary. Plus web search that
 returns real links. Zero dependencies: pure Python standard library.
 
@@ -86,9 +86,11 @@ skipped, so falling through to a different backend is visible rather than silent
 }
 ```
 
-Outcomes are observations, not conclusions — `HTTP 202` is what the server sent;
-whether that is throttling, changed markup or genuinely no matches cannot be
-determined from the response. With SearXNG configured, direct `answers`,
+Outcomes are observations, not conclusions. `HTTP 202`, or
+`HTTP 200, 5,396 characters titled "Captcha", no parsable results`, is what the
+server sent; whether that is throttling, changed markup or genuinely no matches
+cannot be determined from the response. SearXNG names the upstream engines it could
+not reach, and those are passed on. With SearXNG configured, direct `answers`,
 `infoboxes` and `suggestions` appear alongside the results.
 
 A search fetches a **single result page** (~10 results), returned in full by default so
@@ -97,13 +99,14 @@ the first page, refine the query.
 
 ### `web_fetch`
 
-Fetch any page and return its full content as clean Markdown.
+Fetch any public page and return its full content as clean Markdown. Plain text,
+Markdown, JSON and similar files are returned exactly as they are.
 
 | Argument | Type | Description |
 |---|---|---|
 | `url` | string (required) | URL to fetch (scheme optional; `https` assumed) |
 | `mode` | string | `article` (main content only, default), `full` (whole body), `raw` (unconverted HTML), `outline` (heading structure) |
-| `section` | string | Return only this heading's content, plus anything nested under it |
+| `section` | string | Return only this heading's content, plus anything nested under it. An exact heading wins over one that merely contains the text |
 | `links` | string | `inline` (default) keeps link targets; `none` keeps link text but drops URLs |
 | `max_chars` | integer | Optional cap on returned characters (truncates with a note) |
 
@@ -126,8 +129,10 @@ the prose. Links pointing back into the same page are always rendered as plain t
 If a page turns out to be a client-rendered shell, `web_fetch` says so rather than
 returning an empty result as a success:
 
-> _(note: Only 10 characters of readable text were found in 6,856 characters of HTML.
-> This page appears to be rendered client-side by JavaScript…)_
+> _(note: Only 10 characters of readable text were found in 6,856 characters of HTML,
+> so the content you asked for is probably not in the response the server sent…)_
+
+It also says so when a page was cut at the size limit (`NETLENS_MAX_BYTES`).
 
 **Workflow:** `web_search` to find pages, then `web_fetch` to read them.
 
@@ -151,14 +156,59 @@ Pick per call with the `engine` argument, or set a default with
 
 | Environment Variable | Default | Description |
 |---|---|---|
+| `NETLENS_ALLOW_PRIVATE_HOSTS` | — | Private addresses that may be fetched; see [below](#private-addresses) |
 | `NETLENS_SEARCH_ENGINE` | `auto` | Default search backend |
 | `NETLENS_SEARXNG_URL` | — | SearXNG base URL, e.g. `http://192.168.1.10:8888` |
 | `NETLENS_SEARXNG_TIMEOUT` | `8` | Seconds before an unreachable SearXNG is skipped |
 | `NETLENS_USER_AGENT` | Chrome UA | Override the request User-Agent |
-| `NETLENS_MAX_BYTES` | `10485760` | Cap on a single response; larger ones are truncated |
+| `NETLENS_MAX_BYTES` | `10485760` | Cap on a single response; the download stops there. `0` removes the cap |
 | `NETLENS_CACHE_TTL` | `300` | Seconds to reuse a fetched page; `0` disables caching |
 | `NETLENS_HOST_DELAY` | `0.5` | Minimum seconds between requests to the same host |
 | `NETLENS_REQUEST_TIMEOUT` | `120` | Ceiling on a single tool call |
+
+The standard `http_proxy`, `https_proxy`, `all_proxy` and `no_proxy` variables are
+honoured.
+
+### Private addresses
+
+NetLens fetches public internet addresses only. A URL can come from a page the agent
+has just read, and without this rule that page could send it to your router, a
+development server or a cloud metadata endpoint. Loopback, private, link-local and
+other special-purpose addresses are refused, for the URL itself and for every
+redirect, and the connection goes only to the addresses that were checked.
+
+To let it read something local, list it in `NETLENS_ALLOW_PRIVATE_HOSTS`, separated
+by commas:
+
+```json
+{
+  "mcpServers": {
+    "netlens": {
+      "command": "uvx",
+      "args": ["netlens-mcp"],
+      "env": { "NETLENS_ALLOW_PRIVATE_HOSTS": "localhost:3000, 192.168.1.20" }
+    }
+  }
+}
+```
+
+| Entry | Allows |
+|---|---|
+| `localhost:3000` | That host name, on that port |
+| `wiki.lan` | That exact host name, on any port |
+| `192.168.1.20`, `192.168.1.20:8080`, `[::1]:8080` | That address, however it is named |
+| `10.0.0.0/8` | Every address in the range |
+| `*` | Everything, which turns the protection off |
+
+An entry that is not understood allows nothing, and the refusal message names it.
+
+The rule has two exceptions:
+
+- **SearXNG.** The host in `NETLENS_SEARXNG_URL` may be private without being listed,
+  for searches only. `web_fetch` cannot reach it unless it is listed.
+- **Proxies.** When a proxy is configured for a URL, the proxy resolves the name and
+  connects. Names that resolve to a private address here are still refused, but what
+  the proxy itself can reach is up to the proxy.
 
 ### Self-hosted SearXNG
 
@@ -176,9 +226,13 @@ than stalling every search, and the skip is reported in the result.
 - **Direct fetch.** Requests go straight to the target site via the system `curl`
   (better TLS/HTTP-2/compression, so it looks like a real browser), falling back to
   `urllib`. No third-party proxy or reader is involved.
+- **Checked destinations.** Each URL and each redirect is resolved once, checked, and
+  connected to at the checked address.
 - **Local conversion.** HTML → Markdown happens in-process with a hand-rolled
-  `html.parser` converter — headings, lists, links (relative URLs resolved), code
-  blocks, and GFM tables with colspan/rowspan.
+  `html.parser` converter — headings, lists, links (relative URLs resolved against
+  the final address or `<base href>`), code blocks with their whitespace intact, and
+  GFM tables with colspan/rowspan. End tags that HTML lets authors omit are implied,
+  as in a browser.
 - **Content selection, not deletion.** NetLens picks the page's main content region
   — the HTML5 landmark (`<main>` / `<article>` / `[role=main]`) when one exists,
   otherwise the subtree holding the most prose relative to its link density — and
@@ -203,6 +257,7 @@ python -m netlens_mcp.server search "http caching best practices"
 python -m netlens_mcp.server fetch  https://example.com/article
 python -m netlens_mcp.server full   https://example.com   # whole body
 python -m netlens_mcp.server raw    https://example.com   # unconverted HTML
+python -m netlens_mcp.server outline https://example.com  # headings and sizes
 ```
 
 `python -m netlens_mcp` runs the stdio MCP server; `python -m netlens_mcp.server
@@ -212,8 +267,9 @@ python -m netlens_mcp.server raw    https://example.com   # unconverted HTML
 
 ```sh
 pip install -e ".[dev]"
-python -m pytest        # run the test suite
-ruff check .            # lint
+python -m pytest           # run the test suite (no internet needed)
+python tests/smoke_mcp.py  # drive the server over stdio, as a client does
+ruff check .               # lint
 ```
 
 ## Requirements

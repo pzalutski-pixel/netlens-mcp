@@ -1,5 +1,9 @@
 """Tests for HTML -> Markdown conversion, ad/boilerplate stripping, and article isolation."""
 
+import time
+
+import pytest
+
 from netlens_mcp import convert
 
 PAGE = """
@@ -393,3 +397,263 @@ def test_scripts_and_styles_dropped():
     out = convert.page_to_markdown(html, mode="article")["markdown"]
     assert "keep me" in out
     assert "evil()" not in out and ".x{}" not in out
+
+
+# --- reading markup the way a browser does -----------------------------------
+
+
+def _body(html, **kwargs):
+    """Converted body without the source line."""
+    return convert.page_to_markdown(html, "https://e.example/dir/page", **kwargs)["markdown"].split("_\n\n", 1)[1]
+
+
+@pytest.mark.parametrize("dropped", [
+    "<div hidden><p>x</div>",
+    "<div aria-hidden='true'><p>x<p>y</div>",
+    "<ul style='display:none'><li>x<li>y</ul>",
+    "<div class='adsbygoogle'><span>x</div>",
+    "<div hidden><embed src=x><track></div>",
+    "<noscript><div>x</noscript>",
+    "<svg><g><path d='M0'></svg>",
+    "<table hidden><tr><td>x<td>y<tr><td>z</table>",
+])
+def test_unclosed_tags_in_a_dropped_element_do_not_take_the_page_with_them(dropped):
+    out = _body(f"<body><p>Before.</p>{dropped}<p>The rest of the page.</p></body>")
+    assert out == "Before.\n\nThe rest of the page."
+
+
+def test_hidden_content_with_unclosed_tags_stays_hidden():
+    out = _body("<body><div hidden><p>LEAK<div>LEAK</div>LEAK<ul><li>LEAK</ul>LEAK</div><p>Shown.</p></body>")
+    assert out == "Shown."
+
+
+@pytest.mark.parametrize("page", [
+    "<!doctype html><title>T</title><p>Text.",
+    "<html><head><title>T</title><meta charset=utf-8><p>Text.",
+    "<html><head><title>T</title><body><p>Text.",
+    "<head><title>T</title>Text.",
+])
+def test_omitted_head_and_body_tags(page):
+    assert convert.page_to_markdown(page)["markdown"] == "# T\n\nText."
+
+
+def test_optional_end_tags_are_implied():
+    out = _body("<body><ul><li>one<li>two<ul><li>nested</ul><li>three</ul><p>first<p>second"
+                "<dl><dt>term<dd>meaning<dt>other</dl><h2>Next</h2>")
+    assert "\n    - nested" in out and "\n- three" in out, "a sibling item must not nest"
+    assert "first\n\nsecond" in out
+    assert out.endswith("## Next")
+
+
+def test_table_without_optional_end_tags():
+    out = _body("<table><thead><tr><th>Key<th>Value<tbody><tr><td>a<td>1<tr><td>b<td>2</table><p>After</p>")
+    assert "| Key | Value |\n| --- | --- |\n| a | 1 |\n| b | 2 |" in out
+    assert out.endswith("After")
+
+
+def test_stray_end_tag_in_a_cell_does_not_close_the_table():
+    out = _body("<div><table><tr><th>A</div><th>B<tr><td>1<td>2</table></div>")
+    assert "| A | B |" in out and "| 1 | 2 |" in out
+
+
+@pytest.mark.parametrize("tag", ["p", "div", "li", "b", "a href=x", "h2", "blockquote", "table", "td",
+                                 "table><tr><td", "ul><li", "pre", "span", "section", "dl><dd"])
+def test_no_nesting_depth_breaks_conversion(tag):
+    """Unclosed or hostile markup can nest without limit; the text still comes out."""
+    html = "<body>" + f"<{tag}>word " * 5000 + "<p>The end.</p></body>"
+    for mode in ("article", "full"):
+        out = convert.page_to_markdown(html, mode=mode)["markdown"]
+        assert out.count("word") == 5000 and "The end." in out
+
+
+def test_deeply_nested_but_closed_markup_keeps_its_order():
+    n = 2000
+    html = "<body><p>start</p>" + "<div>" * n + "<p>middle</p>" + "</div>" * n + "<p>end</p></body>"
+    out = _body(html)
+    assert out.index("start") < out.index("middle") < out.index("end")
+
+
+@pytest.mark.parametrize("html, title", [
+    ("<title>\n A &amp; B\n C </title><p>x", "A & B C"),
+    ("<title>The <b> tag</b> and &lt;i&gt;</title><p>x", "The <b> tag</b> and <i>"),
+    ("<title></title><title>Second</title><p>x", "Second"),
+    ("<svg><title>Icon</title></svg><title>Page</title><p>x", "Page"),
+    ("<title>Page</title><p>x<svg><title>Icon</title></svg>", "Page"),
+])
+def test_page_title(html, title):
+    page = convert.page_to_markdown(html)
+    assert (page["title"], page["markdown"]) == (title, f"# {title}\n\nx")
+
+
+@pytest.mark.parametrize("end, text", [
+    ("AT&T", "AT&T"), ("&lt;b&gt", "<b>"), ("a & b", "a & b"), ("x<br", "x"), ("x<!-- y", "x"),
+])
+def test_the_very_end_of_a_page(end, text):
+    assert _body(f"<p>Seen {end}") == f"Seen {text}"
+
+
+# --- hostile sizes --------------------------------------------------------------
+
+# n -> a page about n tags long, in shapes where work per tag could grow with the page.
+GROWING = {
+    "p in button": lambda n: "<body><p><button>" + "<div>a" * n,
+    "li": lambda n: "<ul><li>" + "<div>a<li>b" * n,
+    "li beyond a list": lambda n: "<li><ul>" + "<div>a<li>b</ul>" * n,
+    "dt": lambda n: "<dl><dt>" + "<section>a<dt>b" * n,
+    "td": lambda n: "<table><tr><td>" + "<div>a" * n + "<td>b" * n,
+    "tr": lambda n: "<table><tr><td><table>" + "<i>" * n + "<tr>" * n,
+    "end tag out of scope": lambda n: "<p><object>" + "<i>" * n + "</p>" * n,
+    "end tag far out": lambda n: "<b>" + "<div>" * n + "</b><b>" * n,
+    "stray end tags": lambda n: "<div>" * n + "</i>" * n,
+    "title": lambda n: "<title>" * n,
+    "body": lambda n: "<body>" * n,
+    "base": lambda n: "<base " * n,
+    "open quote": lambda n: "<p title='" * n,
+    "comment": lambda n: "<!--" * n,
+    "declaration": lambda n: "<!x" * n,
+    "less-than signs": lambda n: "<" * n * 5,
+    "ampersands": lambda n: "&" * n * 5,
+    "unfinished script": lambda n: "<script></scrip" * n,
+    "digits in a style": lambda n: "<p style='font-size:" + "1" * n * 5 + "x'>a",
+    "colspan": lambda n: f"<table><tr><th>a<th>b<tr><td colspan={n * 200}>a<td>b</table>",
+    "rowspan": lambda n: f"<table><tr><th>a<th>b<tr><td rowspan={n * 200}>a<td>b</table>",
+    "wide and tall table": lambda n: "<table><tr>" + "<th>a" * (n // 4) + "<tr><td>b" * (n // 4) + "</table>",
+}
+
+
+@pytest.mark.parametrize("shape", GROWING)
+def test_time_grows_with_the_page_not_its_square(shape):
+    """Conversion cannot be interrupted, so a small hostile page must not be able to
+    occupy a worker. Four times the page may take about four times as long; sixteen
+    times would be quadratic. The allowance absorbs a busy machine."""
+    def seconds(n):
+        html = GROWING[shape](n)
+        start = time.perf_counter()
+        convert.page_to_markdown(html, "https://e.example/")
+        return time.perf_counter() - start
+
+    small = min(seconds(4000) for _ in range(3))
+    assert seconds(16000) < 8 * small + 0.5
+
+
+def test_output_stays_in_proportion_to_the_page():
+    lists = "<ul>" * 250 + "<li>x" * 1000
+    assert len(_body(lists)) < 100 * len(lists)
+    table = "<table><tr>" + "<th>a" * 2000 + "<tr><td>b" * 2000 + "</table>"
+    out = _body(table)
+    assert len(out) < 2 * len(table) and out.count("a") == out.count("b") == 2000
+
+
+def test_spans_within_reason_are_still_drawn():
+    out = _body("<table><tr><th>A<th>B<th>C<tr><td rowspan=99>r<td colspan=2>c<tr><td>x<td>y</table>")
+    assert "| r | c |  |\n| r | x | y |" in out
+
+
+# --- code blocks --------------------------------------------------------------
+
+
+def test_code_keeps_its_whitespace():
+    code = "a:\n  b: 1\n\n\n\n  c:\n   - d\n\tif x:   \n    e"
+    assert _body(f"<pre>\n{code}\n</pre>") == f"```\n{code}\n```"
+
+
+def test_code_gets_no_markdown_added():
+    out = _body('<pre><code><b>def</b> <a href="/x">f</a>(*<i>args</i>):<br>  <em>pass</em></code></pre>')
+    assert out == "```\ndef f(*args):\n  pass\n```"
+
+
+def test_code_lines_in_their_own_elements():
+    assert _body("<pre><div>one</div><div>  two</div></pre>") == "```\none\n  two\n```"
+    assert _body("<pre><span>one</span>\n<span>two</span>\n</pre>") == "```\none\ntwo\n```"
+
+
+def test_fence_is_longer_than_any_backticks_in_the_code():
+    out = _body("<pre>````md\n```\nx\n```\n````</pre>")
+    assert out.startswith("`````\n````md") and out.endswith("````\n`````")
+
+
+def test_code_in_a_table_cell_stays_on_one_line():
+    out = _body("<table><tr><th>A</th><th>B</th></tr><tr><td><pre>x = 1\n  y</pre></td><td>2</td></tr></table>")
+    assert "| `x = 1 y` | 2 |" in out
+
+
+def test_empty_code_and_empty_headings_leave_nothing_behind():
+    assert _body("<p>a</p><pre>\n</pre><h2><img src=x></h2><p>b</p>") == "a\n\nb"
+
+
+# --- sections -----------------------------------------------------------------
+
+COMMENTED = """# Tool
+
+## Install
+
+```sh
+# download it
+get tool
+## not a heading either
+```
+
+After the code.
+
+~~~~
+# still code
+```
+# and this
+~~~~
+
+## Usage
+
+Run it.
+"""
+
+
+def test_comments_in_code_are_not_headings():
+    assert [s["title"] for s in convert.split_sections(COMMENTED)] == ["Tool", "Install", "Usage"]
+    install = convert.select_section(COMMENTED, "install")
+    assert "After the code." in install and "# and this" in install and "Run it." not in install
+
+
+def test_an_unclosed_fence_does_not_hide_headings():
+    assert "Next" in convert.outline("# Top\n\n```\n\nstray\n\n## Next\n\ntext")
+
+
+def test_html_comments_in_code_do_not_split_the_section():
+    page = "<h2>Install</h2><pre># comment\nrun</pre><p>Then this.</p><h2>Use</h2><p>x</p>"
+    md = convert.page_to_markdown(page)["markdown"]
+    assert convert.outline(md).count("\n") == 1
+    assert "Then this." in convert.select_section(md, "Install")
+
+
+def test_exact_heading_wins_over_an_earlier_partial_match():
+    md = "# History of X - Wiki\n\nintro\n\n# History of X\n\n## Prehistory\n\np\n\n## History\n\nh"
+    assert convert.select_section(md, "history") == "## History\n\nh"
+
+
+def test_the_page_title_is_matched_last():
+    md = "# Installing Foo - Docs\n\nintro\n\n# Installing Foo\n\n## Overview\n\no\n\n## Install steps\n\ns"
+    assert convert.select_section(md, "install") == "## Install steps\n\ns"
+    assert "intro" in convert.select_section(md, "foo - docs")      # still reachable by name
+
+
+def test_headings_match_without_their_markup():
+    md = "# T\n\n## Install guide\n\na\n\n## [Install](https://e.com/#i)[\u00b6](https://e.com/#i)\n\nb"
+    assert convert.select_section(md, "install").endswith("b")
+    assert convert.select_section(md, "  ") is None
+
+
+def test_an_empty_heading_does_not_swallow_the_next_line():
+    assert convert.outline("##\n\nA paragraph.\n\n## Real\n\nx").count("chars") == 1
+
+
+# --- links --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("base, expected", [
+    ("https://cdn.example/docs/", "https://cdn.example/docs/next"),
+    ("/v2/", "https://e.example/v2/next"),
+    ("javascript:alert(1)", "https://e.example/dir/next"),
+    ("https://cdn.example/" + "x" * 3000 + "/", "https://e.example/dir/next"),
+])
+def test_base_href_is_what_links_resolve_against(base, expected):
+    page = f'<html><head><base target="_top" href="{base}"></head><body><p><a href="next">go</a></p></body></html>'
+    assert f"[go]({expected})" in _body(page)
